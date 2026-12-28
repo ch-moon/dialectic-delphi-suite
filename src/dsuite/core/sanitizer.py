@@ -1,0 +1,1211 @@
+"""Pre-flight secret scanner and redactor (fail-closed by default)."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, List, Optional, Pattern, Sequence, Tuple
+
+from dsuite.core.isolation import HarnessError
+
+
+@dataclass(frozen=True)
+class SecretFinding:
+    """Single detected credential/secret match with safe masked preview."""
+
+    kind: str
+    line: int
+    start: int
+    end: int
+    preview: str
+
+
+class SecretLeakError(HarnessError):
+    """Raised when outbound prompts, evidence, schemas, or read_paths contain secrets."""
+
+    def __init__(self, message: str, findings: Sequence[SecretFinding] = ()) -> None:
+        super().__init__(message)
+        self.findings: Tuple[SecretFinding, ...] = tuple(findings)
+
+
+_PLACEHOLDER_VALUES = frozenset(
+    {
+        "none",
+        "null",
+        "true",
+        "false",
+        "changeme",
+        "placeholder",
+        "example",
+        "your_api_key",
+        "your-api-key",
+        "your_key_here",
+        "your-key-here",
+        "your_secret",
+        "your_token",
+        "your_password",
+        "redacted",
+        "replace_me",
+        "dummy",
+        "test",
+        "string",
+        "integer",
+        "number",
+        "boolean",
+        "object",
+        "array",
+    }
+)
+
+_BENIGN_LOOKUP_PREFIXES: Tuple[str, ...] = (
+    "os.environ",
+    "os.getenv",
+    "process.env",
+    "env.",
+    "env[",
+    "environ.",
+    "environ[",
+    "$env:",
+    "$env.",
+    "settings.",
+    "config.",
+    "cfg.",
+    "args.",
+    "self.",
+    "cls.",
+    "getattr(",
+    "getenv(",
+)
+
+_CODE_EXPR_SEGMENT = r"[A-Za-z_$][A-Za-z0-9_$]*(?:\([^()\r\n]*\)|\[[^\[\]\r\n]*\])?"
+_CODE_CALL_OR_SUBSCRIPT_RE = re.compile(
+    rf"^(?:await[ \t]+)?"
+    r"[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*"
+    r"(?:\([^()\r\n]*\)|\[[^\[\]\r\n]*\])+"
+    rf"(?:\.{_CODE_EXPR_SEGMENT})*"
+    r"(?:[ \t]*(?:or|\|\||\?\?)[ \t]*(?:None|null|undefined|''|\"\"|[A-Za-z_][A-Za-z0-9_.]*(?:\([^()\r\n]*\))?))?$"
+)
+_DOTTED_ATTR_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+$")
+_BARE_VAR_IDENT_RE = re.compile(r"^[a-z][a-zA-Z_]{0,31}$")
+
+
+def _strip_inline_code_comment(expr: str) -> str:
+    """Strip trailing inline comments (``# ...`` or `` // ...``) outside quotes and trailing ``;,``."""
+    in_single = False
+    in_double = False
+    escaped = False
+    out_end = len(expr)
+    for idx, ch in enumerate(expr):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and (in_single or in_double):
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            continue
+        if not in_single and not in_double:
+            if ch == "#":
+                out_end = idx
+                break
+            if ch == "/" and idx + 1 < len(expr) and expr[idx + 1] == "/" and (idx == 0 or expr[idx - 1].isspace()):
+                out_end = idx
+                break
+    return expr[:out_end].strip().rstrip(";,")
+
+
+def _segment_looks_like_secret_literal(segment: str) -> bool:
+    """Return True if a dotted identifier segment looks like a secret token rather than an attribute name."""
+    has_upper = any(c.isupper() for c in segment)
+    has_lower = any(c.islower() for c in segment)
+    has_digit = any(c.isdigit() for c in segment)
+    if has_upper and has_lower and has_digit:
+        return True
+    if len(segment) >= 20 and "_" not in segment and has_digit:
+        return True
+    return False
+
+
+def _is_placeholder(value: str) -> bool:
+    v = value.strip().strip("\"'")
+    if not v:
+        return True
+    low = v.lower()
+    if low in _PLACEHOLDER_VALUES:
+        return True
+    if low.startswith(("your_", "your-", "<", "${", "$", "[redacted")):
+        return True
+    if set(low) <= {"x", "*", ".", "-", "_"}:
+        return True
+    return False
+
+
+_KNOWN_TYPE_ATOMS = frozenset(
+    {
+        "str",
+        "int",
+        "float",
+        "bool",
+        "bytes",
+        "bytearray",
+        "none",
+        "any",
+        "object",
+        "list",
+        "dict",
+        "tuple",
+        "set",
+        "frozenset",
+        "sequence",
+        "mapping",
+        "mutablemapping",
+        "iterable",
+        "iterator",
+        "optional",
+        "union",
+        "literal",
+        "annotated",
+        "callable",
+        "final",
+        "classvar",
+        "path",
+        "pathlike",
+        "pattern",
+        "secretstr",
+        "secretbytes",
+        "string",
+        "number",
+        "boolean",
+        "null",
+        "undefined",
+        "unknown",
+        "never",
+    }
+)
+
+_TYPE_CHARS_RE = re.compile(r"^[A-Za-z0-9_.\[\], |]+$")
+_NUM_LITERAL_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+
+
+def _split_top_level(text: str, sep: str) -> List[str]:
+    """Split ``text`` by single-char ``sep`` outside ``[]``/``()`` and quotes."""
+    parts: List[str] = []
+    depth = 0
+    in_single = False
+    in_double = False
+    escaped = False
+    start = 0
+    for idx, ch in enumerate(text):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and (in_single or in_double):
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            continue
+        if in_single or in_double:
+            continue
+        if ch in "([":
+            depth += 1
+        elif ch in ")]" and depth > 0:
+            depth -= 1
+        elif ch == sep and depth == 0:
+            parts.append(text[start:idx])
+            start = idx + 1
+    parts.append(text[start:])
+    return parts
+
+
+def _is_valid_type_expr(type_expr: str) -> bool:
+    """Return True if ``type_expr`` is a Python/TS type annotation (e.g. ``Optional[str]``, ``str | None``)."""
+    expr = type_expr.strip().rstrip(",;")
+    if not expr or not _TYPE_CHARS_RE.match(expr):
+        return False
+    branches = _split_top_level(expr, "|")
+    if not branches:
+        return False
+    for raw_branch in branches:
+        branch = raw_branch.strip()
+        if not branch:
+            return False
+        if "[" in branch:
+            bracket_pos = branch.find("[")
+            if not branch.endswith("]"):
+                return False
+            outer = branch[:bracket_pos].strip()
+            inner = branch[bracket_pos + 1 : -1].strip()
+            if not outer or " " in outer or "\t" in outer:
+                return False
+            base_atom = outer.rsplit(".", 1)[-1].lower()
+            if base_atom not in _KNOWN_TYPE_ATOMS:
+                return False
+            if inner:
+                for arg in _split_top_level(inner, ","):
+                    arg_clean = arg.strip()
+                    if arg_clean == "...":
+                        continue
+                    if not _is_valid_type_expr(arg_clean):
+                        return False
+        else:
+            if " " in branch or "\t" in branch:
+                return False
+            base_atom = branch.rsplit(".", 1)[-1].lower()
+            if base_atom not in _KNOWN_TYPE_ATOMS:
+                return False
+    return True
+
+
+def _is_python_type_annotation_rhs(value: str, *, key: str = "") -> bool:
+    """Skip benign typed variable declarations like ``api_key: Optional[str] = None`` or ``token: str = \"\"``.
+
+    Still catches typed assignments whose default value is a real secret literal
+    (e.g. ``api_key: str = \"realSecret...\"``).
+    """
+    cleaned = _strip_inline_code_comment(value)
+    if not cleaned:
+        return False
+    eq_parts = _split_top_level(cleaned, "=")
+    if len(eq_parts) > 2:
+        return False
+    type_part = eq_parts[0].strip()
+    if not _is_valid_type_expr(type_part):
+        return False
+    if len(eq_parts) == 1:
+        return True
+    default_part = eq_parts[1].strip().rstrip(",;")
+    if default_part in ("", '""', "''", "...", "()", "[]", "{}"):
+        return True
+    if _NUM_LITERAL_RE.match(default_part):
+        return True
+    # Quoted non-empty defaults are only skipped if they are known placeholders
+    if (default_part.startswith('"') and default_part.endswith('"')) or (
+        default_part.startswith("'") and default_part.endswith("'")
+    ):
+        return _is_placeholder(default_part)
+    if _is_placeholder(default_part):
+        return True
+    return _is_benign_code_lookup(
+        default_part,
+        key=key,
+        assign_op=" = ",
+        full_rest=default_part,
+        allow_bare_var=True,
+    )
+
+
+def _is_benign_code_lookup(
+    value: str,
+    *,
+    key: str = "",
+    assign_op: str = "",
+    full_rest: Optional[str] = None,
+    allow_bare_var: bool = True,
+) -> bool:
+    """Skip benign unquoted source-code expressions (attribute lookups, calls, local vars).
+
+    - ``allow_bare_var=True`` is ONLY used for spaced ``=`` code assignments
+      (``token = my_var``, ``api_key = api_key``) — NEVER for YAML ``:`` lines so
+      single-word YAML passwords (``password: correctHorseBatteryStaple``,
+      ``password: supersecretword``) are always detected.
+    - NEVER called for quoted string literals or structured JSON values so secrets under
+      sensitive JSON keys (even prefixed with ``config.`` or ``cfg.``) are always caught.
+    """
+    raw_expr = _strip_inline_code_comment(full_rest if full_rest is not None else value)
+    v = value.strip()
+    if not raw_expr and not v:
+        return False
+
+    # Extract leading statement-delimited fragment (stops at `;`, `,`, `)`, or backtick)
+    # so inline expressions like `token = auth_header; next()` are evaluated cleanly without
+    # masking multi-word passphrases separated by spaces.
+    stmt_expr = re.split(r"[;,)`]", raw_expr, maxsplit=1)[0].strip() if raw_expr else ""
+
+    # 1. Function / method call or subscript expression (e.g. request.headers.get("Authorization"),
+    #    os.environ.get("MY_KEY"), headers["Authorization"], self.get_token().strip())
+    for candidate in (raw_expr, stmt_expr, v):
+        if candidate and ("(" in candidate or "[" in candidate) and _CODE_CALL_OR_SUBSCRIPT_RE.match(candidate):
+            return True
+
+    # 2. Dotted attribute lookup (e.g. secret = cfg.value, auth_token = process.env.AUTH_TOKEN)
+    #    Rejects secret-looking segments containing mixed case + digits so unquoted secrets
+    #    starting with `config.` are still caught.
+    for candidate in (raw_expr, stmt_expr, v):
+        if candidate and _DOTTED_ATTR_RE.match(candidate):
+            segments = candidate.split(".")
+            if not any(_segment_looks_like_secret_literal(seg) for seg in segments):
+                return True
+
+    # 3. Known env/config prefixes when not a secret-looking literal
+    low = (stmt_expr or raw_expr or v).lower()
+    if any(low.startswith(prefix) for prefix in _BENIGN_LOOKUP_PREFIXES):
+        tail = (stmt_expr or raw_expr or v).split(".", 1)[-1]
+        if not _segment_looks_like_secret_literal(tail):
+            return True
+
+    # 4. Plain unquoted local code variable ONLY on spaced `=` assignment with non-ALLCAPS key
+    #    (never on YAML `:` lines!), while preserving uppercase/unspaced `.env` detection.
+    has_spaced_eq = ("=" in assign_op) and ((" " in assign_op) or ("\t" in assign_op))
+    if (
+        allow_bare_var
+        and stmt_expr
+        and has_spaced_eq
+        and key
+        and not key.isupper()
+        and _BARE_VAR_IDENT_RE.match(stmt_expr)
+    ):
+        return True
+
+    return False
+
+
+def _mask_preview(raw: str) -> str:
+    cleaned = raw.strip().replace("\r", "").replace("\n", " ")
+    if len(cleaned) <= 10:
+        return "****"
+    return f"{cleaned[:6]}...****"
+
+
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")
+_PEM_END_RE = re.compile(r"-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")
+
+
+def _scan_pem_spans(text: str) -> List[Tuple[int, int]]:
+    """Scan every PEM private-key BEGIN marker in order, pairing closed blocks and extending unclosed blocks to EOF."""
+    begins = list(_PEM_BEGIN_RE.finditer(text))
+    if not begins:
+        return []
+    ends = list(_PEM_END_RE.finditer(text))
+    spans: List[Tuple[int, int]] = []
+    covered_until = 0
+
+    for idx, b_match in enumerate(begins):
+        if b_match.start() < covered_until:
+            continue
+        next_begin_start = begins[idx + 1].start() if idx + 1 < len(begins) else len(text)
+        matched_end = None
+        for e_match in ends:
+            if e_match.start() >= b_match.end() and e_match.end() <= next_begin_start:
+                matched_end = e_match
+                break
+        if matched_end is not None:
+            span = (b_match.start(), matched_end.end())
+        else:
+            # Unclosed PEM block: redact/block through EOF so no trailing key bytes escape
+            span = (b_match.start(), len(text))
+        spans.append(span)
+        covered_until = span[1]
+    return spans
+
+
+# ASCII-only word boundaries so Hangul-adjacent tokens (e.g. `xai-...는`, `AIza...가`) are always caught.
+_L = r"(?<![A-Za-z0-9_])"
+_R = r"(?![A-Za-z0-9_])"
+
+_TOKEN_PATTERNS: Tuple[Tuple[str, Pattern[str]], ...] = (
+    (
+        "anthropic_api_key",
+        re.compile(rf"{_L}sk-ant-(?:api\d{{2}}-)?[A-Za-z0-9_\-]{{12,}}{_R}"),
+    ),
+    (
+        "openai_api_key",
+        re.compile(rf"{_L}sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_\-]{{16,}}{_R}"),
+    ),
+    (
+        "xai_api_key",
+        re.compile(rf"{_L}xai-[A-Za-z0-9\-_]{{20,}}{_R}"),
+    ),
+    (
+        "google_api_key",
+        re.compile(rf"{_L}AIza[0-9A-Za-z\-_]{{35}}{_R}"),
+    ),
+    (
+        "slack_token",
+        re.compile(rf"{_L}xox[baprs]-[0-9A-Za-z\-]{{10,}}{_R}"),
+    ),
+    (
+        "gitlab_pat",
+        re.compile(rf"{_L}glpat-[A-Za-z0-9\-_]{{16,}}{_R}"),
+    ),
+    (
+        "stripe_key",
+        re.compile(rf"{_L}(?:sk_live|rk_live|pk_live|whsec)_[A-Za-z0-9]{{12,}}{_R}"),
+    ),
+    (
+        "aws_access_key",
+        re.compile(rf"{_L}(?:AKIA|ASIA)[0-9A-Z]{{16}}{_R}"),
+    ),
+    (
+        "jwt_token",
+        re.compile(rf"{_L}eyJ[A-Za-z0-9_\-]{{6,}}\.eyJ[A-Za-z0-9_\-]{{6,}}\.[A-Za-z0-9_\-]{{6,}}{_R}"),
+    ),
+    (
+        "google_oauth_token",
+        re.compile(rf"(?:{_L}ya29\.[A-Za-z0-9_\-\.]{{12,}}|{_L}1//[A-Za-z0-9_\-]{{12,}}){_R}"),
+    ),
+    (
+        "huggingface_token",
+        re.compile(rf"{_L}hf_[A-Za-z0-9]{{12,}}{_R}"),
+    ),
+    (
+        "github_token",
+        re.compile(rf"{_L}(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{{16,}}|github_pat_[A-Za-z0-9_]{{16,}}){_R}"),
+    ),
+    (
+        "bearer_token",
+        re.compile(r"(?i)(?<![A-Za-z0-9_])[\"']?Authorization[\"']?\s*:\s*[\"']?Bearer\s+([^\s\"'<>\r\n]{12,})[\"']?"),
+    ),
+)
+
+# Matches snake_case AND camelCase secret keys (case-insensitive) plus Authorization.
+# Prefix bounded to {0,63}_ to guarantee O(N) scan time even on 256 KiB single-line inputs.
+_SECRET_KEY_FRAGMENT = (
+    r"(?:[A-Za-z][A-Za-z0-9_\-]{0,63}_)?"
+    r"(?:API_KEY|APIKEY|API_SECRET|APISECRET|SECRET_KEY|SECRETKEY|ACCESS_KEY|ACCESSKEY|"
+    r"PRIVATE_KEY|PRIVATEKEY|AUTH_TOKEN|AUTHTOKEN|ACCESS_TOKEN|ACCESSTOKEN|"
+    r"REFRESH_TOKEN|REFRESHTOKEN|CLIENT_SECRET|CLIENTSECRET|PASSWORD|PASSWD|"
+    r"DATABASE_URL|DATABASEURL|SIGNING_SECRET|SIGNINGSECRET|WEBHOOK_SECRET|WEBHOOKSECRET|"
+    r"CREDENTIAL|AUTH_KEY|AUTHKEY|AUTHORIZATION|TOKEN|SECRET)"
+)
+
+_SECRET_KEY_NAME_RE = re.compile(rf"(?i)^{_SECRET_KEY_FRAGMENT}$")
+
+# Quoted `=` assignments (supports spaces and embedded opposite quotes)
+_ENV_ASSIGNMENT_DQUOTED_RE = re.compile(
+    rf"(?i)(?<![A-Za-z0-9_\-])({_SECRET_KEY_FRAGMENT})"
+    r'[ \t]*=[ \t]*"((?:\\"|[^"\r\n]){8,})"'
+)
+_ENV_ASSIGNMENT_SQUOTED_RE = re.compile(
+    rf"(?i)(?<![A-Za-z0-9_\-])({_SECRET_KEY_FRAGMENT})"
+    r"[ \t]*=[ \t]*'((?:\\'|[^'\r\n]){8,})'"
+)
+
+# Unquoted `=` assignment (handles `.env` lines and inline key=value secrets)
+_ENV_ASSIGNMENT_UNQUOTED_RE = re.compile(
+    rf"(?i)(?<![A-Za-z0-9_\-])({_SECRET_KEY_FRAGMENT})"
+    r"([ \t]*=[ \t]*)([^\s'\"#,;}\]\r\n]{8,})"
+)
+
+# JSON / YAML quoted key-value pairs (supports spaces and embedded opposite quotes)
+_STRUCTURED_ASSIGNMENT_DQUOTED_RE = re.compile(
+    rf"(?i)(?<![A-Za-z0-9_\-])(['\"]?)({_SECRET_KEY_FRAGMENT})\1"
+    r'[ \t]*:[ \t]*"((?:\\"|[^"\r\n]){8,})"'
+)
+_STRUCTURED_ASSIGNMENT_SQUOTED_RE = re.compile(
+    rf"(?i)(?<![A-Za-z0-9_\-])(['\"]?)({_SECRET_KEY_FRAGMENT})\1"
+    r"[ \t]*:[ \t]*'((?:\\'|[^'\r\n]){8,})'"
+)
+
+# YAML unquoted key-value lines (allows multi-word values, CRLF-safe)
+_STRUCTURED_ASSIGNMENT_YAML_LINE_RE = re.compile(
+    rf"(?im)^[ \t]*(?:-[ \t]+)?({_SECRET_KEY_FRAGMENT})"
+    r"([ \t]*:[ \t]+)([^'\"#\{\[\}\]\r\n][^\r\n#]*?)(?=[ \t]*(?:$|#|(?:\r?\n)))"
+)
+
+# YAML/inline unquoted single-token key-value pairs anywhere on a line
+_STRUCTURED_ASSIGNMENT_YAML_RE = re.compile(
+    rf"(?im)(?<![A-Za-z0-9_\-])({_SECRET_KEY_FRAGMENT})"
+    r"([ \t]*:[ \t]+)([^\s'\"#,\{\[\}\]\r\n]{8,})(?=[ \t]*(?:$|#|(?:\r?\n)))"
+)
+
+
+def _line_number(text: str, pos: int) -> int:
+    return text.count("\n", 0, pos) + 1
+
+
+def _overlaps(span: Tuple[int, int], existing: Sequence[Tuple[int, int]]) -> bool:
+    s, e = span
+    for es, ee in existing:
+        if s < ee and e > es:
+            return True
+    return False
+
+
+def scan_secrets(text: str) -> List[SecretFinding]:
+    """Scan text for PEM private keys, API keys, OAuth/JWT/Bearer tokens, and inline/.env/JSON/YAML secrets."""
+    if not text:
+        return []
+
+    findings: List[SecretFinding] = []
+    occupied: List[Tuple[int, int]] = []
+
+    # 1. Mixed closed + unclosed PEM private keys (scanned in order)
+    for span in _scan_pem_spans(text):
+        occupied.append(span)
+        findings.append(
+            SecretFinding(
+                kind="private_key_pem",
+                line=_line_number(text, span[0]),
+                start=span[0],
+                end=span[1],
+                preview=_mask_preview(text[span[0] : min(span[1], span[0] + 40)]),
+            )
+        )
+
+    # 2. High-confidence token & header patterns
+    for kind, pattern in _TOKEN_PATTERNS:
+        for match in pattern.finditer(text):
+            span = match.span()
+            raw = match.group(1) if kind == "bearer_token" else match.group(0)
+            if _overlaps(span, occupied):
+                continue
+            if _is_placeholder(raw):
+                continue
+            occupied.append(span)
+            findings.append(
+                SecretFinding(
+                    kind=kind,
+                    line=_line_number(text, span[0]),
+                    start=span[0],
+                    end=span[1],
+                    preview=_mask_preview(raw),
+                )
+            )
+
+    # 3. Quoted `=` assignments (spaces & embedded opposite quotes allowed; never skipped as code lookups)
+    for pattern in (_ENV_ASSIGNMENT_DQUOTED_RE, _ENV_ASSIGNMENT_SQUOTED_RE):
+        for match in pattern.finditer(text):
+            val_span = match.span(2)
+            if _overlaps(val_span, occupied):
+                continue
+            val = match.group(2)
+            if _is_placeholder(val):
+                continue
+            occupied.append(val_span)
+            findings.append(
+                SecretFinding(
+                    kind="env_secret_assignment",
+                    line=_line_number(text, match.start(1)),
+                    start=val_span[0],
+                    end=val_span[1],
+                    preview=f"{match.group(1)}={_mask_preview(val)}",
+                )
+            )
+
+    # 4. Unquoted `=` assignments (skips benign code identifiers, dotted lookups, and method/function calls)
+    for match in _ENV_ASSIGNMENT_UNQUOTED_RE.finditer(text):
+        val_span = match.span(3)
+        if _overlaps(val_span, occupied):
+            continue
+        key = match.group(1)
+        assign_op = match.group(2)
+        val = match.group(3)
+        line_end = text.find("\n", val_span[0])
+        if line_end == -1:
+            line_end = len(text)
+        full_rest = text[val_span[0] : line_end].rstrip("\r")
+        if _is_placeholder(val) or _is_benign_code_lookup(
+            val, key=key, assign_op=assign_op, full_rest=full_rest
+        ):
+            continue
+        occupied.append(val_span)
+        findings.append(
+            SecretFinding(
+                kind="env_secret_assignment",
+                line=_line_number(text, match.start(1)),
+                start=val_span[0],
+                end=val_span[1],
+                preview=f"{key}={_mask_preview(val)}",
+            )
+        )
+
+    # 5. JSON / YAML quoted assignments (camelCase, spaces, embedded opposite quotes; never skipped as code lookups)
+    for pattern in (_STRUCTURED_ASSIGNMENT_DQUOTED_RE, _STRUCTURED_ASSIGNMENT_SQUOTED_RE):
+        for match in pattern.finditer(text):
+            val_span = match.span(3)
+            if _overlaps(val_span, occupied):
+                continue
+            val = match.group(3)
+            if _is_placeholder(val):
+                continue
+            occupied.append(val_span)
+            findings.append(
+                SecretFinding(
+                    kind="inline_secret_assignment",
+                    line=_line_number(text, match.start(2)),
+                    start=val_span[0],
+                    end=val_span[1],
+                    preview=f"{match.group(2)}={_mask_preview(val)}",
+                )
+            )
+
+    # 6a. YAML unquoted key-value lines (catches both single-word AND space-containing YAML secrets;
+    #     skips Python/TS type annotations like `api_key: Optional[str] = None` / `token: str = ""`
+    #     and NEVER skips bare single-word values as code variables)
+    for match in _STRUCTURED_ASSIGNMENT_YAML_LINE_RE.finditer(text):
+        val_span = match.span(3)
+        if _overlaps(val_span, occupied):
+            continue
+        key = match.group(1)
+        assign_op = match.group(2)
+        val = match.group(3).strip()
+        if len(val) < 8:
+            continue
+        if (
+            _is_placeholder(val)
+            or _is_python_type_annotation_rhs(val, key=key)
+            or _is_benign_code_lookup(
+                val, key=key, assign_op=assign_op, full_rest=val, allow_bare_var=False
+            )
+        ):
+            continue
+        occupied.append(val_span)
+        findings.append(
+            SecretFinding(
+                kind="inline_secret_assignment",
+                line=_line_number(text, match.start(1)),
+                start=val_span[0],
+                end=val_span[1],
+                preview=f"{key}={_mask_preview(val)}",
+            )
+        )
+
+    # 6b. YAML/inline unquoted single-token assignments anywhere on a line (never skips bare words)
+    for match in _STRUCTURED_ASSIGNMENT_YAML_RE.finditer(text):
+        val_span = match.span(3)
+        if _overlaps(val_span, occupied):
+            continue
+        key = match.group(1)
+        assign_op = match.group(2)
+        val = match.group(3)
+        if (
+            _is_placeholder(val)
+            or _is_python_type_annotation_rhs(val, key=key)
+            or _is_benign_code_lookup(
+                val, key=key, assign_op=assign_op, full_rest=val, allow_bare_var=False
+            )
+        ):
+            continue
+        occupied.append(val_span)
+        findings.append(
+            SecretFinding(
+                kind="inline_secret_assignment",
+                line=_line_number(text, match.start(1)),
+                start=val_span[0],
+                end=val_span[1],
+                preview=f"{key}={_mask_preview(val)}",
+            )
+        )
+
+    findings.sort(key=lambda f: (f.start, f.end))
+    return findings
+
+
+def _apply_redaction_pass(
+    text: str,
+    findings: Sequence[SecretFinding],
+    *,
+    preserve_lines: bool = False,
+) -> str:
+    chunks: List[str] = []
+    cursor = 0
+    for finding in findings:
+        if finding.start < cursor:
+            continue
+        chunks.append(text[cursor : finding.start])
+        marker = f"[REDACTED:{finding.kind}]"
+        if preserve_lines:
+            matched_text = text[finding.start : finding.end]
+            parts = matched_text.splitlines(keepends=True)
+            if len(parts) > 1 or (parts and parts[0].endswith(("\n", "\r"))):
+                rebuilt: List[str] = []
+                for part in parts:
+                    if part.endswith("\r\n"):
+                        eol = "\r\n"
+                    elif part.endswith("\n"):
+                        eol = "\n"
+                    elif part.endswith("\r"):
+                        eol = "\r"
+                    else:
+                        eol = ""
+                    rebuilt.append(marker + eol)
+                chunks.append("".join(rebuilt))
+            else:
+                chunks.append(marker)
+        else:
+            chunks.append(marker)
+        cursor = finding.end
+    chunks.append(text[cursor:])
+    return "".join(chunks)
+
+
+def redact_secrets(text: str, *, preserve_lines: bool = False) -> Tuple[str, List[SecretFinding]]:
+    """Replace all detected secrets with ``[REDACTED:<kind>]`` markers and re-verify cleanliness."""
+    all_findings: List[SecretFinding] = []
+    current = text
+    for _ in range(3):
+        findings = scan_secrets(current)
+        if not findings:
+            break
+        all_findings.extend(findings)
+        current = _apply_redaction_pass(current, findings, preserve_lines=preserve_lines)
+    return current, all_findings
+
+
+def sanitize_text(
+    text: str,
+    *,
+    redact: bool = False,
+    source: str = "input",
+    preserve_lines: bool = False,
+) -> Tuple[str, int]:
+    """Pre-flight secret gate.
+
+    - ``redact=False`` (default): fail-closed, raising ``SecretLeakError``.
+    - ``redact=True``: returns ``(redacted_text, findings_count)``.
+    """
+    if redact:
+        redacted, findings = redact_secrets(text, preserve_lines=preserve_lines)
+        return redacted, len(findings)
+
+    findings = scan_secrets(text)
+    if findings:
+        details = "; ".join(
+            f"{f.kind} (line {f.line}: {f.preview})" for f in findings[:6]
+        )
+        extra = f" (+{len(findings) - 6} more)" if len(findings) > 6 else ""
+        raise SecretLeakError(
+            f"Pre-flight secret scan blocked outbound {source}: {len(findings)} finding(s): "
+            f"{details}{extra}. Re-run with redact=True / --redact to mask before sending.",
+            findings=findings,
+        )
+    return text, 0
+
+
+_SCHEMA_VALUE_KEYS = frozenset({"default", "const", "example", "examples", "enum"})
+
+
+def _sanitize_json_inner(
+    obj: Any,
+    *,
+    redact: bool,
+    source: str,
+    sensitive_context: bool,
+) -> Tuple[Any, int]:
+    if obj is None or isinstance(obj, (bool, int, float)):
+        return obj, 0
+
+    if isinstance(obj, str):
+        # Structured JSON string values under sensitive keys are ALWAYS literal data —
+        # never skip them via source-code lookup heuristics!
+        if sensitive_context and len(obj.strip()) >= 6 and not _is_placeholder(obj):
+            if redact:
+                return "[REDACTED:inline_secret_assignment]", 1
+            finding = SecretFinding(
+                kind="inline_secret_assignment",
+                line=1,
+                start=0,
+                end=len(obj),
+                preview=_mask_preview(obj),
+            )
+            raise SecretLeakError(
+                f"Pre-flight secret scan blocked outbound {source}: "
+                f"inline_secret_assignment ({finding.preview}). "
+                "Re-run with redact=True / --redact to mask before sending.",
+                findings=(finding,),
+            )
+        return sanitize_text(obj, redact=redact, source=source)
+
+    if isinstance(obj, list):
+        out_list: List[Any] = []
+        total = 0
+        for idx, item in enumerate(obj):
+            clean_item, cnt = _sanitize_json_inner(
+                item,
+                redact=redact,
+                source=f"{source}[{idx}]",
+                sensitive_context=sensitive_context,
+            )
+            out_list.append(clean_item)
+            total += cnt
+        return out_list, total
+
+    if isinstance(obj, tuple):
+        out_items: List[Any] = []
+        total = 0
+        for idx, item in enumerate(obj):
+            clean_item, cnt = _sanitize_json_inner(
+                item,
+                redact=redact,
+                source=f"{source}[{idx}]",
+                sensitive_context=sensitive_context,
+            )
+            out_items.append(clean_item)
+            total += cnt
+        return tuple(out_items), total
+
+    if isinstance(obj, dict):
+        out_dict: dict[Any, Any] = {}
+        total = 0
+        for key, value in obj.items():
+            key_str = str(key)
+            clean_key, k_cnt = sanitize_text(key_str, redact=redact, source=f"{source}.<key>")
+            total += k_cnt
+
+            is_sensitive_key = bool(_SECRET_KEY_NAME_RE.match(key_str))
+            if is_sensitive_key and isinstance(value, str):
+                clean_val, v_cnt = _sanitize_json_inner(
+                    value,
+                    redact=redact,
+                    source=f"{source}.{key_str}",
+                    sensitive_context=True,
+                )
+                out_dict[clean_key] = clean_val
+                total += v_cnt
+                continue
+
+            if is_sensitive_key and isinstance(value, dict):
+                # Inspect JSON Schema property dicts (default / const / example / examples / enum)
+                # under a sensitive property name such as `properties.password.default`.
+                sub_dict: dict[Any, Any] = {}
+                for sk, sv in value.items():
+                    sk_str = str(sk)
+                    c_sk, sk_cnt = sanitize_text(sk_str, redact=redact, source=f"{source}.{key_str}.<key>")
+                    total += sk_cnt
+                    child_sensitive = sk_str.lower() in _SCHEMA_VALUE_KEYS
+                    c_sv, sv_cnt = _sanitize_json_inner(
+                        sv,
+                        redact=redact,
+                        source=f"{source}.{key_str}.{sk_str}",
+                        sensitive_context=child_sensitive,
+                    )
+                    sub_dict[c_sk] = c_sv
+                    total += sv_cnt
+                out_dict[clean_key] = sub_dict
+                continue
+
+            child_ctx = sensitive_context and (key_str.lower() in _SCHEMA_VALUE_KEYS)
+            if is_sensitive_key and isinstance(value, (list, tuple)):
+                child_ctx = True
+            clean_val, v_cnt = _sanitize_json_inner(
+                value,
+                redact=redact,
+                source=f"{source}.{key_str}",
+                sensitive_context=child_ctx,
+            )
+            out_dict[clean_key] = clean_val
+            total += v_cnt
+
+        return out_dict, total
+
+    return obj, 0
+
+
+def sanitize_json_value(
+    obj: Any,
+    *,
+    redact: bool = False,
+    source: str = "json",
+) -> Tuple[Any, int]:
+    """Recursively scan (and optionally redact) secrets across JSON objects, keys, and strings."""
+    cleaned, total = _sanitize_json_inner(
+        obj,
+        redact=redact,
+        source=source,
+        sensitive_context=False,
+    )
+    if not redact and isinstance(cleaned, (dict, list)):
+        try:
+            serialized = json.dumps(cleaned, ensure_ascii=False)
+        except (TypeError, ValueError):
+            serialized = ""
+        if serialized:
+            sanitize_text(serialized, redact=False, source=source)
+    return cleaned, total
+
+
+_SKIP_SCAN_DIRS = frozenset({".git", "__pycache__", "node_modules", ".venv", "venv", ".mypy_cache", ".pytest_cache"})
+_SAFE_ENV_TEMPLATES = frozenset({".env.example", ".env.sample", ".env.template"})
+
+
+def _is_env_secret_filename(name: str) -> bool:
+    low = name.lower()
+    if low in _SAFE_ENV_TEMPLATES:
+        return False
+    return low == ".env" or low.startswith(".env.")
+
+
+@dataclass(frozen=True)
+class VerifiedReadFile:
+    """Verified-clean scannable text file approved for isolated ``--read-path`` staging."""
+
+    root_index: int
+    source_path: Path
+    stage_relpath: Path
+
+
+def _is_mostly_printable_text(text: str) -> bool:
+    if not text:
+        return True
+    if "\x00" in text:
+        return False
+    printable = sum(1 for ch in text if ch.isprintable() or ch in "\r\n\t")
+    return (printable / len(text)) >= 0.85
+
+
+def _decode_scannable_text(raw: bytes) -> Optional[str]:
+    """Decode UTF-8, UTF-16 (BOM or BOM-less LE/BE), or UTF-32 text; return ``None`` for binary files."""
+    if not raw:
+        return ""
+
+    # 1. Explicit UTF-32 BOM (check before UTF-16 since FF FE 00 00 shares FF FE prefix)
+    if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        trimmed = raw[: len(raw) - (len(raw) % 4)]
+        try:
+            return trimmed.decode("utf-32", errors="replace")
+        except UnicodeError:
+            return None
+
+    # 2. Explicit UTF-16 BOM (LE or BE)
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        trimmed = raw[: len(raw) - (len(raw) % 2)]
+        try:
+            return trimmed.decode("utf-16", errors="replace")
+        except UnicodeError:
+            return None
+
+    # 3. UTF-8 (with or without BOM) when no NUL bytes exist
+    if b"\x00" not in raw:
+        if raw.startswith(b"\xef\xbb\xbf"):
+            return raw.decode("utf-8-sig", errors="replace")
+        return raw.decode("utf-8", errors="replace")
+
+    # 4. BOM-less UTF-16LE / UTF-16BE detection (NUL-interleaved ASCII/text)
+    sample = raw[:4096]
+    sample = sample[: len(sample) - (len(sample) % 2)]
+    if len(sample) >= 4:
+        even_bytes = sample[0::2]
+        odd_bytes = sample[1::2]
+        pairs = len(even_bytes)
+        even_nulls = even_bytes.count(0)
+        odd_nulls = odd_bytes.count(0)
+        min_nulls = max(2, int(pairs * 0.25))
+        max_other_nulls = int(pairs * 0.05)
+
+        trimmed = raw[: len(raw) - (len(raw) % 2)]
+        if odd_nulls >= min_nulls and even_nulls <= max_other_nulls:
+            try:
+                decoded = trimmed.decode("utf-16-le", errors="strict")
+                if _is_mostly_printable_text(decoded):
+                    return decoded
+            except UnicodeDecodeError:
+                pass
+        if even_nulls >= min_nulls and odd_nulls <= max_other_nulls:
+            try:
+                decoded = trimmed.decode("utf-16-be", errors="strict")
+                if _is_mostly_printable_text(decoded):
+                    return decoded
+            except UnicodeDecodeError:
+                pass
+
+    return None
+
+
+def _is_within_root(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def collect_verified_read_path_files(
+    read_paths: Sequence[str | Path],
+    *,
+    max_files: int = 200,
+    max_bytes: int = 262_144,
+    scan_content: bool = True,
+) -> List[VerifiedReadFile]:
+    """Fail-closed scan and collect verified scannable text files from ``--read-path`` inputs.
+
+    Guarantees:
+    - Rejects missing paths, symlinks escaping a granted directory, unreadable files/dirs,
+      ``.env`` files (by raw or resolved name), ``> max_files`` total files, and ANY file
+      ``> max_bytes`` (checked BEFORE binary/UTF-16 classification!).
+    - Decodes and scans UTF-8, UTF-16 (with or without BOM), and UTF-32 text files so
+      UTF-16 secrets are caught instead of skipped as binary.
+    - Excludes ``_SKIP_SCAN_DIRS`` (``.git``, ``node_modules``, ``.venv``, ``__pycache__``,
+      etc.) and unscanned binary files from the returned ``VerifiedReadFile`` list so
+      staging mirrors ONLY verified-scanned clean text files.
+    """
+    if max_files < 1 or max_bytes < 1:
+        raise HarnessError(
+            f"Invalid scan limits: max_files={max_files}, max_bytes={max_bytes} must be positive."
+        )
+
+    files_scanned = 0
+    verified: List[VerifiedReadFile] = []
+
+    def _on_walk_error(exc: OSError) -> None:
+        raise HarnessError(
+            f"Pre-flight --read-path scan could not traverse directory: {exc}. "
+            "Refusing to grant --read-path access to unreadable directories."
+        ) from exc
+
+    def _scan_one_file(
+        file_path: Path,
+        display: str,
+        *,
+        root_index: int,
+        stage_relpath: Path,
+        raw_name: Optional[str] = None,
+    ) -> None:
+        nonlocal files_scanned
+        resolved_file = file_path.resolve()
+        if scan_content and (
+            _is_env_secret_filename(resolved_file.name)
+            or _is_env_secret_filename(file_path.name)
+            or (raw_name is not None and _is_env_secret_filename(raw_name))
+        ):
+            finding = SecretFinding(
+                kind="env_file",
+                line=1,
+                start=0,
+                end=len(file_path.name),
+                preview=display,
+            )
+            raise SecretLeakError(
+                f"Pre-flight --read-path scan blocked '{display}': .env files are forbidden inside "
+                "--read-path. Remove .env files from the directory or pass clean individual files "
+                "via --read-path <file>.",
+                findings=(finding,),
+            )
+        files_scanned += 1
+        if files_scanned > max_files:
+            raise HarnessError(
+                f"Pre-flight --read-path scan exceeded max_files={max_files} limit at '{display}'. "
+                "Pass narrower subdirectories or clean individual files via --read-path <file>."
+            )
+        try:
+            with resolved_file.open("rb") as fh:
+                raw = fh.read(max_bytes + 1)
+        except OSError as exc:
+            raise HarnessError(
+                f"Pre-flight --read-path scan could not read '{display}': {exc}. "
+                "Refusing to grant --read-path access to unreadable files."
+            ) from exc
+        # Check size cap BEFORE binary / UTF-16 classification so >256 KiB binary or UTF-16
+        # files ALWAYS fail closed!
+        if len(raw) > max_bytes:
+            raise HarnessError(
+                f"Pre-flight --read-path scan blocked '{display}': file exceeds "
+                f"max_bytes={max_bytes} scan cap. Split the file or pass a smaller clean file "
+                "via --read-path <file>."
+            )
+        text = _decode_scannable_text(raw)
+        if text is None:
+            return  # unscanned binary file: excluded from staged read scope
+        if scan_content:
+            findings = scan_secrets(text)
+            if findings:
+                details = "; ".join(
+                    f"{f.kind} (line {f.line}: {f.preview})" for f in findings[:6]
+                )
+                extra = f" (+{len(findings) - 6} more)" if len(findings) > 6 else ""
+                raise SecretLeakError(
+                    f"Pre-flight --read-path scan blocked '{display}': {len(findings)} finding(s): "
+                    f"{details}{extra}. Remove secrets from the directory or pass clean individual "
+                    "files via --read-path <file>.",
+                    findings=findings,
+                )
+        verified.append(
+            VerifiedReadFile(
+                root_index=root_index,
+                source_path=resolved_file,
+                stage_relpath=stage_relpath,
+            )
+        )
+
+    for idx, raw_rp in enumerate(read_paths):
+        raw_path = Path(raw_rp)
+        rp = raw_path.resolve()
+        if not rp.exists():
+            raise HarnessError(f"read_path does not exist: {raw_rp}")
+        if rp.is_file():
+            _scan_one_file(
+                rp,
+                rp.name,
+                root_index=idx,
+                stage_relpath=Path(f"{idx:02d}_{rp.name}"),
+                raw_name=raw_path.name,
+            )
+            continue
+        if not rp.is_dir():
+            raise HarnessError(f"Unsupported read_path (not a regular file or directory): {raw_rp}")
+        dir_label = rp.name or "root"
+        for dirpath, dirnames, filenames in os.walk(rp, onerror=_on_walk_error):
+            dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_SCAN_DIRS)
+            for fname in sorted(filenames):
+                fpath = Path(dirpath) / fname
+                try:
+                    rel_path = fpath.relative_to(rp)
+                    rel = rel_path.as_posix()
+                except ValueError:
+                    rel_path = Path(fname)
+                    rel = fname
+                if fpath.is_symlink():
+                    try:
+                        target_resolved = fpath.resolve()
+                    except OSError as exc:
+                        raise HarnessError(
+                            f"Pre-flight --read-path scan could not resolve symlink '{rel}': {exc}."
+                        ) from exc
+                    if not _is_within_root(target_resolved, rp):
+                        raise HarnessError(
+                            f"Pre-flight --read-path scan blocked symlink '{rel}' escaping granted directory."
+                        )
+                _scan_one_file(
+                    fpath,
+                    rel,
+                    root_index=idx,
+                    stage_relpath=Path(f"{idx:02d}_{dir_label}") / rel_path,
+                    raw_name=fname,
+                )
+
+    return verified
+
+
+def scan_read_paths_for_secrets(
+    read_paths: Sequence[str | Path],
+    *,
+    max_files: int = 200,
+    max_bytes: int = 262_144,
+) -> List[VerifiedReadFile]:
+    """Fail-closed secret scan for ``--read-path`` files and directories.
+
+    Returns the list of verified-clean scannable text files approved for staging.
+    Raises ``SecretLeakError`` on ``.env`` files or secrets, and ``HarnessError`` on
+    missing/unreadable paths, escaping symlinks, ``> max_files``, or ``> max_bytes``.
+    """
+    return collect_verified_read_path_files(
+        read_paths,
+        max_files=max_files,
+        max_bytes=max_bytes,
+        scan_content=True,
+    )
+
+
+def assert_no_secrets(text: str, *, source: str = "input") -> None:
+    """Convenience fail-closed check raising ``SecretLeakError`` on any finding."""
+    sanitize_text(text, redact=False, source=source)
+
+
+__all__ = [
+    "SecretFinding",
+    "SecretLeakError",
+    "VerifiedReadFile",
+    "scan_secrets",
+    "redact_secrets",
+    "sanitize_text",
+    "sanitize_json_value",
+    "collect_verified_read_path_files",
+    "scan_read_paths_for_secrets",
+    "assert_no_secrets",
+]

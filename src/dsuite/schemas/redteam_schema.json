@@ -1,0 +1,142 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "RedTeamCritique",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "evaluator_model",
+    "viability_score",
+    "executive_verdict",
+    "attack_vectors",
+    "unbroken_strengths"
+  ],
+  "properties": {
+    "evaluator_model": {
+      "type": "string",
+      "description": "Identifier of the Red Team evaluator."
+    },
+    "viability_score": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100,
+      "description": "0-100 score rating technical, logical, and operational viability."
+    },
+    "executive_verdict": {
+      "type": "string",
+      "description": "Blunt summary of why this draft will succeed or fail in reality."
+    },
+    "attack_vectors": {
+      "type": "array",
+      "description": "Identified flaws. CRITICAL severity is strictly capped at max 2 items.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "severity",
+          "category",
+          "target_quote_or_section",
+          "failure_scenario",
+          "concrete_remediation"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Issue identifier, e.g., RT-01"
+          },
+          "severity": {
+            "type": "string",
+            "enum": ["CRITICAL", "MAJOR", "MINOR"],
+            "description": "CRITICAL = guaranteed failure in reality (max 2 allowed); MAJOR = significant risk; MINOR = nitpick."
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "LOGIC_CONTRADICTION",
+              "EXECUTION_BOTTLENECK",
+              "HIDDEN_COST_OR_COMPLEXITY",
+              "EDGE_CASE_FAILURE",
+              "SECURITY_OR_RELIABILITY",
+              "ANCHOR_VIOLATION"
+            ]
+          },
+          "target_quote_or_section": {
+            "type": "string",
+            "description": "Exact part of the draft being attacked."
+          },
+          "failure_scenario": {
+            "type": "string",
+            "description": "Concrete step-by-step scenario of how this fails in practice."
+          },
+          "concrete_remediation": {
+            "type": "string",
+            "description": "Specific actionable fix without over-engineering."
+          },
+          "confidence_level": {
+            "type": "string",
+            "enum": ["grounded_in_evidence", "needs_verification", "assumption"],
+            "description": "Epistemic grounding tag for this critique."
+          },
+          "is_defensive_bloat": {
+            "type": "boolean",
+            "description": "True only if remediation adds non-critical defensive/process bureaucracy."
+          },
+          "is_hard_security_boundary": {
+            "type": "boolean",
+            "description": "True if this issue involves an actual security, secret, or data-loss boundary."
+          },
+          "violates_anchor": {
+            "type": "boolean",
+            "description": "True if the draft violated one of the Immutable Non-Negotiables."
+          }
+        }
+      }
+    },
+    "unbroken_strengths": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Sharp edges or strong mechanisms in the draft that survived Red Team attack and must be kept."
+    },
+    "immutable_anchors_intact": {
+      "type": "boolean",
+      "description": "False if the draft watered down or broke any immutable non-negotiable."
+    },
+    "anchor_violations": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Specific immutable anchors violated in this draft, if any."
+    },
+    "missing_deliverables": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Required deliverables missing from the draft."
+    },
+    "evidence_checked": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Concrete sections, files, or evidence lines actually inspected."
+    },
+    "limitations": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Aspects that could not be verified from the provided evidence bundle."
+    },
+    "wysiati": {
+      "type": "string",
+      "description": "What You See Is All There Is: critical missing context or unseen perspectives."
+    },
+    "bias_circuit_breaker": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional Kahneman-Lovallo-Sibony 6-bias audit of the draft.",
+      "properties": {
+        "self_interest_bias": { "type": "string" },
+        "affect_heuristic": { "type": "string" },
+        "groupthink_sunflower": { "type": "string" },
+        "saliency_availability": { "type": "string" },
+        "confirmation_anchoring": { "type": "string" },
+        "overconfidence_planning_fallacy": { "type": "string" }
+      }
+    }
+  }
+}

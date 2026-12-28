@@ -1,0 +1,76 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "SODACausalMap",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "lens_name",
+    "problem_statement",
+    "nodes",
+    "edges",
+    "evidence_checked",
+    "limitations",
+    "wysiati"
+  ],
+  "properties": {
+    "lens_name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Stakeholder/analytical lens (e.g., engineering, operations, user_ux, security, merged)."
+    },
+    "problem_statement": { "type": "string", "minLength": 1 },
+    "nodes": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "label", "node_type"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "label": { "type": "string", "minLength": 1 },
+          "node_type": {
+            "type": "string",
+            "enum": ["cause", "intermediate", "option", "goal", "risk"]
+          }
+        }
+      }
+    },
+    "edges": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["source", "target", "polarity", "rationale", "confidence_level"],
+        "properties": {
+          "source": { "type": "string", "minLength": 1 },
+          "target": { "type": "string", "minLength": 1 },
+          "polarity": {
+            "type": "string",
+            "enum": ["+", "-"],
+            "description": "'+' = reinforces/increases target; '-' = suppresses/decreases target."
+          },
+          "rationale": { "type": "string", "minLength": 1 },
+          "confidence_level": {
+            "type": "string",
+            "enum": ["grounded_in_evidence", "needs_verification", "assumption"]
+          }
+        }
+      }
+    },
+    "evidence_checked": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "limitations": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "wysiati": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Causal links treated as hypotheses plus unrepresented stakeholders or variables."
+    }
+  }
+}

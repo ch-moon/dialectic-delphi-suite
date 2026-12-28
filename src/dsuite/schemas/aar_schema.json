@@ -1,0 +1,98 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AfterActionReview",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "run_id",
+    "topic",
+    "q1_intended_goal",
+    "q2_actual_outcome",
+    "q3_variance_reasons",
+    "q4_sustain",
+    "q4_improve",
+    "evidence_checked",
+    "limitations",
+    "wysiati"
+  ],
+  "properties": {
+    "run_id": { "type": "string", "minLength": 1 },
+    "topic": { "type": "string", "minLength": 1 },
+    "timestamp_utc": { "type": "string" },
+    "method_used": { "type": "string" },
+    "q1_intended_goal": {
+      "type": "string",
+      "minLength": 1,
+      "description": "AAR Q1: What was supposed to happen?"
+    },
+    "q2_actual_outcome": {
+      "type": "string",
+      "minLength": 1,
+      "description": "AAR Q2: What actually happened?"
+    },
+    "q3_variance_reasons": {
+      "type": "array",
+      "minItems": 1,
+      "description": "AAR Q3: Why was there a difference between plan and reality?",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["reason", "category", "confidence_level"],
+        "properties": {
+          "reason": { "type": "string", "minLength": 1 },
+          "category": {
+            "type": "string",
+            "enum": [
+              "estimation_error",
+              "scope_change",
+              "technical_surprise",
+              "process_friction",
+              "external_dependency",
+              "good_execution"
+            ]
+          },
+          "confidence_level": {
+            "type": "string",
+            "enum": ["grounded_in_evidence", "needs_verification", "assumption"]
+          }
+        }
+      }
+    },
+    "q4_sustain": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "AAR Q4a: Concrete behaviors/practices to sustain next time."
+    },
+    "q4_improve": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "AAR Q4b: Concrete behaviors/practices to change next time."
+    },
+    "planned_duration_hours": { "type": "number", "minimum": 0.0 },
+    "actual_duration_hours": { "type": "number", "minimum": 0.0 },
+    "planned_cost": { "type": "number", "minimum": 0.0 },
+    "actual_cost": { "type": "number", "minimum": 0.0 },
+    "minority_opinion_vindicated": {
+      "type": "boolean",
+      "description": "True if a dissenting/minority opinion from prior deliberation proved right."
+    },
+    "proposed_rules": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Draft rule proposals for human review (NEVER auto-mutates canonical rules or security guards)."
+    },
+    "evidence_checked": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "limitations": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "wysiati": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Missing post-execution signals or delayed downstream effects not yet observable."
+    }
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "topic": "Multi-region API token migration: short-lived JWT + rotating refresh vs. read-replicated Redis sessions",
+  "variant": "modified",
+  "profile": "grok_native",
+  "chair": "agy",
+  "exclude_chairman_from_members": true,
+  "cross_exam": false,
+  "evidence_sources": [
+    "examples/sample_plan.md"
+  ],
+  "questions": [
+    "Which authentication architecture best balances <60s emergency revocation against multi-region latency?",
+    "What concrete failure modes could break mobile concurrent token refresh or 5-minute rollback?",
+    "What minimum safeguards must be verified before Week 2 canary rollout?"
+  ],
+  "panelists": [
+    {
+      "id": "architect_integrity",
+      "provider": "claude",
+      "role": "Systems architecture, security boundaries & maintainability auditor",
+      "lens": "Audit cryptographic key rotation, revocation semantics, and long-term maintainability."
+    },
+    {
+      "id": "execution_redteam",
+      "provider": "codex",
+      "role": "Execution feasibility, latency, cost & edge-case red team",
+      "lens": "Attack concurrency edge cases, PostgreSQL refresh write load, and rollback failure paths."
+    },
+    {
+      "id": "contrarian_challenger",
+      "provider": "grok",
+      "role": "Low-filter contrarian challenger (native xAI Grok CLI)",
+      "lens": "Challenge whether JWT migration is warranted over simpler regional caching; cite the evidence bundle or tag [HYPOTHESIS]."
+    }
+  ]
+}

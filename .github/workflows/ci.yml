@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  validate-and-test:
+    name: "${{ matrix.os }} / Python ${{ matrix.python-version }}"
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        python-version: ["3.10", "3.12"]
+
+    env:
+      PYTHONUTF8: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Validate plugin manifests, packaged schemas, catalog, PII hygiene, and Python syntax
+        run: python -X utf8 scripts/validate.py
+
+      - name: Run offline unit and mock E2E test suite
+        env:
+          PYTHONPATH: src
+        run: python -X utf8 -m unittest discover -s tests -v
+
+      - name: Verify clean wheel install outside repository (no PYTHONPATH)
+        run: |
+          python -X utf8 -m pip install --no-deps .
+          python -X utf8 -c "import os, shutil, subprocess, sys, tempfile; d = tempfile.mkdtemp(prefix='dsuite_wheel_'); env = {k: v for k, v in os.environ.items() if k.upper() != 'PYTHONPATH'}; exe = shutil.which('dsuite'); assert exe, 'dsuite not found on PATH'; subprocess.run([sys.executable, '-X', 'utf8', '-c', 'from dsuite.core.schemas import BUILTIN_SCHEMA_NAMES, load_builtin_schema; assert len(BUILTIN_SCHEMA_NAMES) == 14; [load_builtin_schema(n) for n in sorted(BUILTIN_SCHEMA_NAMES)]'], cwd=d, env=env, check=True); subprocess.run([sys.executable, '-X', 'utf8', '-m', 'dsuite', '--version'], cwd=d, env=env, check=True); [subprocess.run([exe, *args], cwd=d, env=env, check=True) for args in (['--version'], ['catalog'], ['route', 'Should we migrate session auth to short-lived JWT across two regions?'], ['demo', '--out-dir', os.path.join(d, 'demo_run')])]"
+
+  validate-and-test-macos:
+    name: "macos-15-intel / Python 3.10 + 3.12"
+    runs-on: macos-15-intel
+
+    env:
+      PYTHONUTF8: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.10"
+
+      - name: "[Py 3.10] Validate manifests, schemas, catalog, PII hygiene, and syntax"
+        run: python -X utf8 scripts/validate.py
+
+      - name: "[Py 3.10] Run offline unit and mock E2E test suite"
+        env:
+          PYTHONPATH: src
+        run: python -X utf8 -m unittest discover -s tests -v
+
+      - name: "[Py 3.10] Verify isolated-venv wheel install outside repository (no PYTHONPATH)"
+        run: |
+          python -X utf8 -c "import os, subprocess, sys, tempfile; assert sys.version_info[:2] == (3, 10), sys.version; repo = os.getcwd(); d = tempfile.mkdtemp(prefix='dsuite_wheel_310_'); venv = os.path.join(d, 'venv'); env = {k: v for k, v in os.environ.items() if k.upper() != 'PYTHONPATH'}; subprocess.run([sys.executable, '-m', 'venv', venv], check=True); vpy = os.path.join(venv, 'bin', 'python'); vexe = os.path.join(venv, 'bin', 'dsuite'); subprocess.run([vpy, '-X', 'utf8', '-m', 'pip', 'install', '--no-deps', repo], cwd=d, env=env, check=True); assert os.path.isfile(vexe), f'missing {vexe}'; subprocess.run([vpy, '-X', 'utf8', '-c', 'import sys; assert sys.version_info[:2] == (3, 10); from dsuite.core.schemas import BUILTIN_SCHEMA_NAMES, load_builtin_schema; assert len(BUILTIN_SCHEMA_NAMES) == 14; [load_builtin_schema(n) for n in sorted(BUILTIN_SCHEMA_NAMES)]'], cwd=d, env=env, check=True); subprocess.run([vpy, '-X', 'utf8', '-m', 'dsuite', '--version'], cwd=d, env=env, check=True); [subprocess.run([vexe, *args], cwd=d, env=env, check=True) for args in (['--version'], ['catalog'], ['route', 'Should we migrate session auth to short-lived JWT across two regions?'], ['demo', '--out-dir', os.path.join(d, 'demo_run')])]"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: "[Py 3.12] Validate manifests, schemas, catalog, PII hygiene, and syntax"
+        run: python -X utf8 scripts/validate.py
+
+      - name: "[Py 3.12] Run offline unit and mock E2E test suite"
+        env:
+          PYTHONPATH: src
+        run: python -X utf8 -m unittest discover -s tests -v
+
+      - name: "[Py 3.12] Verify isolated-venv wheel install outside repository (no PYTHONPATH)"
+        run: |
+          python -X utf8 -c "import os, subprocess, sys, tempfile; assert sys.version_info[:2] == (3, 12), sys.version; repo = os.getcwd(); d = tempfile.mkdtemp(prefix='dsuite_wheel_312_'); venv = os.path.join(d, 'venv'); env = {k: v for k, v in os.environ.items() if k.upper() != 'PYTHONPATH'}; subprocess.run([sys.executable, '-m', 'venv', venv], check=True); vpy = os.path.join(venv, 'bin', 'python'); vexe = os.path.join(venv, 'bin', 'dsuite'); subprocess.run([vpy, '-X', 'utf8', '-m', 'pip', 'install', '--no-deps', repo], cwd=d, env=env, check=True); assert os.path.isfile(vexe), f'missing {vexe}'; subprocess.run([vpy, '-X', 'utf8', '-c', 'import sys; assert sys.version_info[:2] == (3, 12); from dsuite.core.schemas import BUILTIN_SCHEMA_NAMES, load_builtin_schema; assert len(BUILTIN_SCHEMA_NAMES) == 14; [load_builtin_schema(n) for n in sorted(BUILTIN_SCHEMA_NAMES)]'], cwd=d, env=env, check=True); subprocess.run([vpy, '-X', 'utf8', '-m', 'dsuite', '--version'], cwd=d, env=env, check=True); [subprocess.run([vexe, *args], cwd=d, env=env, check=True) for args in (['--version'], ['catalog'], ['route', 'Should we migrate session auth to short-lived JWT across two regions?'], ['demo', '--out-dir', os.path.join(d, 'demo_run')])]"

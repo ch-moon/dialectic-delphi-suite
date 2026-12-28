@@ -1,0 +1,108 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "PipelineDecisionGate",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "gate_id",
+    "pipeline",
+    "from_stage",
+    "to_stage",
+    "status",
+    "summary",
+    "metrics",
+    "stage_artifacts",
+    "created_at",
+    "decided_at",
+    "decided_by",
+    "note"
+  ],
+  "properties": {
+    "gate_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+      "description": "Unique identifier for this decision gate within a run directory (e.g. stage1_to_stage2)."
+    },
+    "pipeline": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Pipeline identifier (e.g. premortem-to-fmea, delphi-to-dialectic)."
+    },
+    "from_stage": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Completed upstream stage identifier."
+    },
+    "to_stage": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Gated downstream stage waiting for explicit approval."
+    },
+    "status": {
+      "type": "string",
+      "enum": ["pending", "approved", "rejected"],
+      "description": "Current gate decision state."
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Concise human-readable summary of Stage 1 findings to review before continuing."
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Deterministic Stage 1 metrics (e.g. finding counts, AP counts, consensus counts)."
+    },
+    "stage_artifacts": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Paths to Stage 1 artifacts available for operator inspection."
+    },
+    "created_at": {
+      "type": "string",
+      "minLength": 1,
+      "description": "UTC ISO-8601 timestamp when the gate was created."
+    },
+    "decided_at": {
+      "type": ["string", "null"],
+      "description": "UTC ISO-8601 timestamp when the gate was approved or rejected (null while pending)."
+    },
+    "decided_by": {
+      "type": ["string", "null"],
+      "description": "Human operator or actor who approved/rejected the gate."
+    },
+    "note": {
+      "type": ["string", "null"],
+      "description": "Optional rationale or operator instruction recorded with the gate decision."
+    },
+    "overrides": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "description": "Optional parameter overrides supplied upon approval for the downstream stage."
+    },
+    "run_id": {
+      "type": ["string", "null"],
+      "description": "Run identifier binding this gate approval to a specific execution directory."
+    },
+    "stage1_artifact_sha256": {
+      "type": ["string", "null"],
+      "description": "SHA-256 digest of Stage 1 artifacts pinned at gate creation/approval time."
+    },
+    "config_sha256": {
+      "type": ["string", "null"],
+      "description": "SHA-256 digest of effective Stage 2 configuration pinned at gate approval time."
+    },
+    "decision_history": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      },
+      "description": "Append-only audit trail of gate decision events."
+    }
+  }
+}

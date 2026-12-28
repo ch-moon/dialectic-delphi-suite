@@ -1,0 +1,65 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dialectic-delphi-suite"
+version = "2.1.0"
+description = "Deterministic BYOS multi-model decision science suite: 15 frameworks (10 CLI-runnable methods + 1 RCF calculator + 4 cataloged specs) across 4+1 isolated AI CLIs with progressive guides, Decision Gates, and zero external Python dependencies."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = []
+authors = [
+  { name = "Dialectic & Delphi Suite Contributors" },
+]
+keywords = [
+  "decision-science",
+  "delphi",
+  "dialectic",
+  "ahp",
+  "fmea",
+  "premortem",
+  "soda",
+  "idea-protocol",
+  "ngt",
+  "multi-model",
+  "claude",
+  "codex",
+  "gemini",
+  "grok",
+  "grok-cli",
+  "orca",
+  "decision-gates",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Software Development :: Quality Assurance",
+]
+
+[project.urls]
+Homepage = "https://github.com/ch-moon/dialectic-delphi-suite"
+Repository = "https://github.com/ch-moon/dialectic-delphi-suite"
+Issues = "https://github.com/ch-moon/dialectic-delphi-suite/issues"
+
+[project.scripts]
+dsuite = "dsuite.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+dsuite = ["methods/*.json", "schemas/*.json"]

@@ -1,0 +1,38 @@
+# Python bytecode & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Runtime artifacts, runs, ledgers & temp state (kept out of plugin source)
+runs/
+history/
+*.jsonl
+*.log
+tmp/
+.tmp/
+
+# Secrets & local overrides
+.env
+.env.*
+!.env.example
+
+# OS / Editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+*.bak
+*.bak_*
+.idea/
+.vscode/

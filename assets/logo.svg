@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <!-- Outer subtle ring with >10% margin -->
+  <circle cx="64" cy="64" r="48" stroke="#6366F1" stroke-width="4" stroke-dasharray="8 6" opacity="0.85" />
+  <!-- Triangle connecting the 3 engines (Gemini, Claude, Codex) -->
+  <path d="M64 26 L98 86 L30 86 Z" stroke="#38BDF8" stroke-width="4.5" stroke-linejoin="round" fill="#0F172A" fill-opacity="0.35" />
+  <!-- Center synthesis core -->
+  <circle cx="64" cy="66" r="10" fill="#F43F5E" stroke="#FFFFFF" stroke-width="2.5" />
+  <!-- Lines from vertices to center consensus -->
+  <line x1="64" y1="26" x2="64" y2="56" stroke="#94A3B8" stroke-width="2.5" />
+  <line x1="98" y1="86" x2="72" y2="71" stroke="#94A3B8" stroke-width="2.5" />
+  <line x1="30" y1="86" x2="56" y2="71" stroke="#94A3B8" stroke-width="2.5" />
+  <!-- Top Vertex: Chair / Synthesizer -->
+  <circle cx="64" cy="26" r="9" fill="#38BDF8" stroke="#FFFFFF" stroke-width="2.5" />
+  <!-- Bottom Right Vertex: Claude Opus -->
+  <circle cx="98" cy="86" r="9" fill="#F59E0B" stroke="#FFFFFF" stroke-width="2.5" />
+  <!-- Bottom Left Vertex: Codex -->
+  <circle cx="30" cy="86" r="9" fill="#10B981" stroke="#FFFFFF" stroke-width="2.5" />
+</svg>

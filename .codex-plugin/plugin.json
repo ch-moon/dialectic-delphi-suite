@@ -1,0 +1,51 @@
+{
+  "name": "dialectic-delphi-suite",
+  "version": "2.1.0",
+  "description": "Deterministic BYOS multi-model decision science suite: 15 frameworks (10 CLI-runnable methods + 1 RCF calculator + 4 cataloged specs) across 4+1 isolated local AI CLIs (Claude, Codex, Antigravity/Gemini, Cursor/Grok, native xAI Grok CLI), version-matched progressive guides, CLI-enforced pipeline Decision Gates, and zero external Python dependencies.",
+  "author": {
+    "name": "Dialectic & Delphi Suite Contributors",
+    "url": "https://github.com/ch-moon/dialectic-delphi-suite"
+  },
+  "homepage": "https://github.com/ch-moon/dialectic-delphi-suite",
+  "repository": "https://github.com/ch-moon/dialectic-delphi-suite",
+  "license": "MIT",
+  "keywords": [
+    "decision-science",
+    "delphi",
+    "dialectic",
+    "ahp",
+    "fmea",
+    "premortem",
+    "soda",
+    "idea-protocol",
+    "ngt",
+    "multi-model",
+    "claude",
+    "codex",
+    "gemini",
+    "grok",
+    "grok-cli",
+    "orca",
+    "decision-gates",
+    "skills"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Dialectic & Delphi Suite",
+    "shortDescription": "15 frameworks (10 CLI runners + 1 RCF calc + 4 specs) across 4+1 isolated AI CLIs + Python math + Decision Gates",
+    "longDescription": "Bring Your Own Subscriptions (BYOS): 15 decision-science frameworks (10 CLI-runnable methods + 1 RCF baseline calculator + 4 cataloged specs) across Claude, Codex, Antigravity, Cursor/Grok, and native xAI Grok CLI—with deterministic Python math (Saaty AHP, Hemming IDEA, tie-corrected NGT, official AIAG-VDA 2019 FMEA, SODA causal mapping), version-matched guides (`dsuite guide`), CLI-enforced `--gate` checkpoints, and zero external Python dependencies.",
+    "developerName": "Dialectic & Delphi Suite Contributors",
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://github.com/ch-moon/dialectic-delphi-suite",
+    "defaultPrompt": [
+      "Use dsuite route to choose the lightest sufficient decision-science method for this problem.",
+      "Run a 4-family blind Delphi panel with evidence parity and neutral third-family synthesis.",
+      "Stress-test this plan with the Dialectic Goal Loop or a gated Pre-mortem -> FMEA Action Priority pipeline (--gate)."
+    ]
+  }
+}

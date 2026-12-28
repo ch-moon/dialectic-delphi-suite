@@ -1,0 +1,598 @@
+{
+  "version": "2.1.0",
+  "description": "Catalog of 15 academically validated management & decision science methodologies grouped by 5 core management functions (10 full CLI runners, 1 CLI statistical calculator [RCF], and 4 cataloged protocol specs).",
+  "status_counts": {
+    "cli_runner": 10,
+    "cli_calculator": 1,
+    "spec_only": 4,
+    "total": 15
+  },
+  "two_of_three_rule": {
+    "criteria": [
+      "irreversible",
+      "cross_project",
+      "security_boundary"
+    ],
+    "threshold": 2,
+    "guidance": "Convene a heavy multi-family panel only when at least 2 of 3 criteria hold (irreversible commitment, cross-project/strategic scope, or security/safety/data-loss boundary). For trivial or reversible edits, use single-model execution instead."
+  },
+  "functions": {
+    "extract": {
+      "order": 1,
+      "label_en": "Knowledge Extraction",
+      "label_ko": "지식 추출",
+      "description_en": "Elicit tacit expert cues, decision rules, and critical-incident heuristics.",
+      "description_ko": "숙련가의 암묵지, 결정 단서, 핵심 사건 휴리스틱을 체계적으로 추출합니다."
+    },
+    "structure": {
+      "order": 2,
+      "label_en": "Structuring & Strategic Planning",
+      "label_ko": "구조화 · 전략기획",
+      "description_en": "Frame messy problems into causal maps, outcome chains, 2x2 futures, and balanced metrics.",
+      "description_ko": "복잡하고 모호한 문제를 인과지도, 성과 사슬, 2x2 시나리오, 균형 지표로 구조화합니다."
+    },
+    "deliberate": {
+      "order": 3,
+      "label_en": "Judgment Synthesis & Forecasting",
+      "label_ko": "판단 종합 · 예측",
+      "description_en": "Combine independent judgments via blind Delphi, NGT voting, AHP weights, IDEA intervals, or RCF base rates.",
+      "description_ko": "독립 전문가 판단을 블라인드 델파이, NGT 투표, AHP 가중치, IDEA 신뢰구간, RCF 기준율로 종합합니다."
+    },
+    "challenge": {
+      "order": 4,
+      "label_en": "Adversarial Critique & Risk Verification",
+      "label_ko": "비판 · 위험 검증",
+      "description_en": "Stress-test drafts and strategies via Devil's Advocacy, Dialectical Inquiry, Pre-mortem, and FMEA Action Priority.",
+      "description_ko": "악마의 변호인, 변증법적 탐구, 사전부검, FMEA Action Priority로 기획안과 전략의 취약점을 검증합니다."
+    },
+    "learn": {
+      "order": 5,
+      "label_en": "Knowledge Accumulation & Learning",
+      "label_ko": "지식 축적 · 학습",
+      "description_en": "Close the loop after execution by recording plan-vs-actual variance into a reusable reference ledger.",
+      "description_ko": "실행 후 계획 대비 실적 차이를 사후검토 원장에 기록해 다음 예측(RCF)과 규칙(CTA)으로 환류합니다."
+    }
+  },
+  "presets": [
+    {
+      "id": "strategic_crossroads",
+      "name_en": "Strategic / Architecture Crossroads",
+      "name_ko": "전략 · 아키텍처 갈림길",
+      "methods": ["soda", "di", "ahp"],
+      "description": "Structure messy root causes -> pit opposing Strategy A vs B -> weight criteria with CR<=0.10."
+    },
+    {
+      "id": "proposal_hardening",
+      "name_en": "Proposal & Design Hardening",
+      "name_ko": "기획서 · 설계서 완성 검증",
+      "methods": ["da_loop", "premortem", "fmea"],
+      "description": "Devil's Advocacy + Persona loop -> Pre-mortem obituaries -> official AIAG-VDA 2019 FMEA AP(H/M/L)."
+    },
+    {
+      "id": "forecast_and_learn",
+      "name_en": "Quantitative Forecast & Closed-Loop Learning",
+      "name_ko": "정량 예측 · 실행 후 학습 루프",
+      "methods": ["idea", "rcf", "aar"],
+      "description": "4-point 80% CI elicitation + outside-view base-rate calibration (dsuite aar rcf) -> post-execution AAR ledger feedback."
+    }
+  ],
+  "methods": [
+    {
+      "id": "delphi",
+      "number": 1,
+      "function": "deliberate",
+      "function_label_en": "Judgment Synthesis & Forecasting",
+      "function_label_ko": "판단 종합 · 예측",
+      "name_en": "Delphi Method",
+      "name_ko": "델파이 기법",
+      "academic_origin": "Dalkey & Helmer (1963); Rowe & Wright (1999)",
+      "phase": "v2.0",
+      "implementation_status": "cli_runner",
+      "cli_runnable": true,
+      "cli_command": "dsuite run delphi",
+      "math_engine": "delphi_stats",
+      "schema": "delphi_verdict_schema.json",
+      "summary_en": "Anonymous multi-family expert deliberation with blind shuffling, speaker scrubbing, optional Round 1.5 cross-examination, Python numeric convergence stats, and a neutral third-family LLM chair synthesizing prose verdicts.",
+      "summary_ko": "익명 랜덤 셔플, 화자 자기언급 스크러빙, 선택적 1.5라운드 교차검토, Python 수치 수렴 통계, 제3진영 중립 좌장 LLM 종합을 결합한 이종 모델 숙의 기법입니다.",
+      "core_output_en": "Blind consensus report, structured verdict JSON, and preserved minority opinions.",
+      "core_output_ko": "블라인드 합의 보고서, 구조화 평결 JSON, 보존된 소수의견 목록.",
+      "four_lab_roles": {
+        "claude": "Coherence, structural integrity, and user-impact risk panelist",
+        "codex": "Execution feasibility, cost, and edge-case engineering panelist",
+        "grok": "Contrarian panelist probing shared assumptions (role explicitly disclosed)",
+        "gemini": "Neutral third-family chair synthesizing blinded outputs without chairing its own drafts"
+      },
+      "triggers_en": ["consensus", "delphi", "architecture council", "policy options", "multi-expert", "strategic decision", "high uncertainty", "panel", "market entry", "expansion", "go-to-market", "strategy", "launch"],
+      "triggers_ko": ["델파이", "합의", "전문가 패널", "아키텍처 결정", "정책 대안", "다각도 검토", "의견 수렴", "시장 진출", "신규 사업", "전략", "사업 확장"],
+      "anti_triggers": [
+        "Trivial, easily reversible edits taking under 10 minutes",
+        "Pure numeric interval estimation (use IDEA instead)",
+        "Fast short-list voting over discrete options (use NGT instead)"
+      ],
+      "confusion_pair": "NGT (fast ideation + ranked voting) and IDEA (4-point numeric interval aggregation)",
+      "cost_tier": "high"
+    },
+    {
+      "id": "ngt",
+      "number": 2,
+      "function": "deliberate",
+      "function_label_en": "Judgment Synthesis & Forecasting",
+      "function_label_ko": "판단 종합 · 예측",
+      "name_en": "Nominal Group Technique (NGT)",
+      "name_ko": "명목집단기법 (NGT)",
+      "academic_origin": "Delbecq & Van de Ven (1974)",
+      "phase": "v2.1",
+      "implementation_status": "cli_runner",
+      "cli_runnable": true,
+      "cli_command": "dsuite run ngt",
+      "math_engine": "ngt",
+      "schema": "ngt_schema.json",
+      "summary_en": "Physically separates silent independent idea generation from per-voter shuffled ranked voting, aggregated deterministically via Borda count, Condorcet check, and exact tie-corrected Kendall's W.",
+      "summary_ko": "침묵의 독립 아이디어 발산과 투표자별 셔플 순위 투표를 분리하고 Borda·Condorcet·동점 보정 Kendall's W로 수리 집계합니다.",
+      "core_output_en": "Deduplicated candidate shortlist, Borda ranking, Condorcet winner, and tie-corrected Kendall's W concordance.",
+      "core_output_ko": "중복 통합 후보군, Borda 순위표, Condorcet 승자, 동점 보정 Kendall's W 일치도 계수.",
+      "four_lab_roles": {
+        "claude": "UX/human-centric silent ideation and independent ranked ballot",
+        "codex": "Engineering/practical silent ideation and independent ranked ballot",
+        "grok": "Unconventional contrarian ideation and independent ranked ballot",
+        "gemini": "Neutral deduplication/clarification and independent ranked ballot"
+      },
+      "triggers_en": ["brainstorm", "prioritize", "shortlist", "rank options", "voting", "ngt", "nominal group", "backlog ranking", "ideas"],
+      "triggers_ko": ["명목집단", "브레인스토밍", "아이디어 발굴", "우선순위 투표", "순위 결정", "후보 압축", "백로그 정리"],
+      "anti_triggers": [
+        "Only 1 existing proposal needing critique (use da_loop)",
+        "Complex weighted multi-criteria trade-offs requiring consistency verification (use ahp)",
+        "Single factual question with an objective answer"
+      ],
+      "confusion_pair": "Delphi (deep iterative consensus on complex policy/architecture) and AHP (ratio-scale criterion weighting)",
+      "cost_tier": "medium"
+    },
+    {
+      "id": "ahp",
+      "number": 3,
+      "function": "deliberate",
+      "function_label_en": "Judgment Synthesis & Forecasting",
+      "function_label_ko": "판단 종합 · 예측",
+      "name_en": "Analytic Hierarchy Process (AHP)",
+      "name_ko": "계층분석법 (AHP)",
+      "academic_origin": "Saaty (1980)",
+      "phase": "v2.1",
+      "implementation_status": "cli_runner",
+      "cli_runnable": true,
+      "cli_command": "dsuite run ahp",
+      "math_engine": "ahp",
+      "schema": "ahp_schema.json",
+      "summary_en": "Decomposes multi-criteria decisions into pairwise ratio comparisons with forward/reverse swap debiasing, full-precision eigenvector weights, CR<=0.10 verification, worst-triad repair, and +/-10%p sensitivity analysis.",
+      "summary_ko": "다기준 의사결정을 쌍대비교로 분해해 스왑 위치편향 제거, 정밀 고유벡터 가중치, CR<=0.10 일관성 검증, 최대 모순 삼조 수정, ±10%p 민감도 분석을 수행합니다.",
+      "core_output_en": "Consistent criterion weights (CR<=0.10), option scores, worst-triad diagnostic, and +/-10%p rank-reversal sensitivity report.",
+      "core_output_ko": "일관성 검증된 평가기준 가중치(CR<=0.10), 대안 종합점수, 모순 삼조 진단, ±10%p 순위 역전 민감도 보고서.",
+      "four_lab_roles": {
+        "claude": "Forward + swapped pairwise comparisons emphasizing maintainability and user value",
+        "codex": "Forward + swapped pairwise comparisons emphasizing engineering reliability and cost",
+        "grok": "Forward + swapped pairwise comparisons challenging default trade-off assumptions",
+        "gemini": "Criteria hierarchy framing and sensitivity interpretation (all matrix math executed in Python)"
+      },
+      "triggers_en": ["ahp", "criteria weight", "multi-criteria", "mcdm", "pairwise", "trade-off matrix", "vendor selection", "score alternatives", "weighting"],
+      "triggers_ko": ["계층분석", "가중치", "다기준", "쌍대비교", "평가기준", "대안 선정", "트레이드오프 점수", "벤더 선정"],
+      "anti_triggers": [
+        "Binary yes/no choice with no competing evaluation criteria",
+        "More than 10 criteria at a single level without hierarchical grouping",
+        "Purely subjective brainstorming before options are defined (use NGT first)"
+      ],
+      "confusion_pair": "NGT (ordinal ranking without criterion weights) and DI (challenging opposing strategic premises)",
+      "cost_tier": "medium"
+    },
+    {
+      "id": "da_loop",
+      "number": 4,
+      "function": "challenge",
+      "function_label_en": "Adversarial Critique & Risk Verification",
+      "function_label_ko": "비판 · 위험 검증",
+      "name_en": "Devil's Advocacy + Beneficiary Persona Loop",
+      "name_ko": "악마의 변호인 + 수혜자 페르소나 루프",
+      "academic_origin": "Schwenk (1990) + Dialectic Triage Architecture",
+      "phase": "v2.0",
+      "implementation_status": "cli_runner",
+      "cli_runnable": true,
+      "cli_command": "dsuite run da-loop",
+      "math_engine": "triage",
+      "schema": "triage_schema.json",
+      "summary_en": "Iteratively stress-tests a single draft using an independent Red Team attacker and Beneficiary Persona rejection simulator, arbitrated by a deterministic anti-bloat, anti-oscillation Triage Gate.",
+      "summary_ko": "단일 기획안/설계서를 독립 레드팀 공격과 수혜자 페르소나 이탈 시뮬레이션으로 동시 검증하고, 결정론적 물타기·진동 방지 트리아지 게이트로 수렴시킵니다.",
+      "core_output_en": "Converged or High-Water Mark artifact, triage verdicts, oscillation diagnostics, and final report.",
+      "core_output_ko": "수렴 완료(또는 하이워터마크) 최종 산출물, 트리아지 평결서, 핑퐁 진동 진단, 최종 리포트.",
+      "four_lab_roles": {
+        "claude": "Beneficiary persona rejection simulator and low-fatigue UX defender",
+        "codex": "Technical/logical Red Team attacker exposing execution bottlenecks and hidden costs",
+        "grok": "Low-filter assumption breaker for secondary Red Team stress tests",
+        "gemini": "Anchor lock author and constrained synthesizer executing only approved patches"
+      },
+      "triggers_en": ["devil's advocacy", "red team", "critique", "stress test draft", "polish proposal", "persona rejection", "dialectic loop", "review plan", "hardening"],
+      "triggers_ko": ["악마의 변호인", "레드팀", "기획안 검증", "초안 공격", "딸깍 루프", "페르소나 검증", "물타기 방지", "설계서 리뷰"],
+      "anti_triggers": [
+        "Fundamental fork between two opposing strategies with no draft yet (use di)",
+        "Trivial copyediting or 5-minute code tweaks",
+        "Tasks with no clear beneficiary or acceptance criteria"
+      ],
+      "confusion_pair": "Dialectical Inquiry (pitting 2 complete opposing strategies against each other rather than attacking 1 draft)",
+      "cost_tier": "high"
+    },
+    {
+      "id": "di",
+      "number": 5,
+      "function": "challenge",
+      "function_label_en": "Adversarial Critique & Risk Verification",
+      "function_label_ko": "비판 · 위험 검증",
+      "name_en": "Dialectical Inquiry (Strategy A vs Strategy B)",
+      "name_ko": "변증법적 탐구법 (DI)",
+      "academic_origin": "Mason & Mitroff (1981); Schwenk (1990)",
+      "phase": "v2.1",
+      "implementation_status": "cli_runner",
+      "cli_runnable": true,
+      "cli_command": "dsuite run di",
+      "math_engine": null,
+      "schema": "di_schema.json",
+      "summary_en": "Assigns opposing core premises to two distinct model families on the SAME evidence bundle to build two full-strength competing strategies (A vs B), followed by cross-examination and third-family synthesis.",
+      "summary_ko": "동일 증거 번들에서 출발해 상반된 핵심 전제를 서로 다른 모델 진영에 배정, 동급 완성도의 전략 A vs B를 구축·교차심문한 뒤 제3진영이 경계조건과 제3의 합을 도출합니다.",
+      "core_output_en": "Full Strategy A & B specifications, cross-examination record, boundary conditions (When A wins vs When B wins), and synthesized Strategy C.",
+      "core_output_ko": "전략 A/B 완성본, 전제 교차심문록, 승리 경계조건(When A vs B wins), 통합 전략 C.",
+      "four_lab_roles": {
+        "claude": "Strategy A author (e.g., integrity/safety/maintainability-first premise)",
+        "codex": "Strategy B author (e.g., speed/minimalism/execution-first premise)",
+        "grok": "Alternative Strategy B or cross-exam challenger breaking strawman defenses",
+        "gemini": "Neutral third-family synthesizer mapping boundary conditions and Strategy C"
+      },
+      "triggers_en": ["a vs b", "option a vs option b", "versus", "competing strategies", "dialectical inquiry", "opposing premises", "build vs buy", "monolith vs microservices", "architectural fork", "should we enter", "go or no-go"],
+      "triggers_ko": ["변증법적 탐구", "A안 vs B안", "전략 대결", "상반된 전제", "대항 전략", "양자택일", "근본 방향", "선제 투자 vs 단계적", "진출해야 할까", "해야 할까"],
+      "anti_triggers": [
+        "Polishing an already-chosen single draft (use da_loop)",
+        "Ranking 5+ discrete feature ideas (use ngt or ahp)",
+        "Low-stakes reversible implementation details"
+      ],
+      "confusion_pair": "Devil's Advocacy (attacks 1 existing plan) vs Dialectical Inquiry (constructs 2 full rival plans from opposite premises)",
+      "cost_tier": "high"
+    },
+    {
+      "id": "soda",
+      "number": 6,
+      "function": "structure",
+      "function_label_en": "Structuring & Strategic Planning",
+      "function_label_ko": "구조화 · 전략기획",
+      "name_en": "SODA (Strategic Options Development & Analysis)",
+      "name_ko": "전략적 대안 개발 및 분석법 (SODA)",
+      "academic_origin": "Eden & Ackermann (1988)",
+      "phase": "v2.2",
+      "implementation_status": "cli_runner",
+      "cli_runnable": true,
+      "cli_command": "dsuite run soda",
+      "math_engine": "soda",
+      "schema": "soda_schema.json",
+      "summary_en": "Externalizes messy, ill-defined problems into a merged causal cognitive map analyzed deterministically for root-cause Tails, outcome Heads, centrality Hubs, Feedback Loops (Tarjan SCC), Potent Options, and Mermaid diagrams.",
+      "summary_ko": "문제 정의조차 모호한 복잡 과제를 인과지도로 외재화하고 Python 그래프 엔진으로 근본원인(Tail), 결과(Head), 핵심허브, 피드백 루프(Tarjan SCC), 유력 레버와 Mermaid 다이어그램을 산출합니다.",
+      "core_output_en": "Merged causal graph, Tail/Head/Hub/Cycle analysis, potent lever rankings, and quoted Mermaid flowchart.",
+      "core_output_ko": "통합 인과 그래프, Tail/Head/허브/사이클 분석표, 유력 레버 순위, Mermaid 플로우차트.",
+      "four_lab_roles": {
+        "claude": "User/organizational lens causal edge extraction",
+        "codex": "Technical/operational bottleneck lens causal edge extraction",
+        "grok": "Incentive/political/hidden-cause lens causal edge extraction",
+        "gemini": "Synonym node merging and executive interpretation of Python graph output"
+      },
+      "triggers_en": ["root cause", "causal map", "messy problem", "feedback loop", "vicious cycle", "system bottleneck", "soda", "problem structuring", "why is this failing"],
+      "triggers_ko": ["인과지도", "근본 원인", "복잡한 문제", "악순환", "피드백 루프", "병목 구조", "문제 구조화", "원인 분석"],
+      "anti_triggers": [
+        "Well-defined option comparison with known criteria (use ahp)",
+        "Simple single-cause bug debugging",
+        "Treating causal hypotheses as proven empirical causality without measurement"
+      ],
+      "confusion_pair": "Logic Model (linear Input->Output->Outcome program plan) vs SODA (exploratory causal network with cycles)",
+      "cost_tier": "medium"
+    },
+    {
+      "id": "logic_model",
+      "number": 7,
+      "function": "structure",
+      "function_label_en": "Structuring & Strategic Planning",
+      "function_label_ko": "구조화 · 전략기획",
+      "name_en": "Logic Model",
+      "name_ko": "논리모형",
+      "academic_origin": "W.K. Kellogg Foundation / Program Evaluation Theory",
+      "phase": "v2.2",
+      "implementation_status": "spec_only",
+      "cli_runnable": false,
+      "cli_command": null,
+      "math_engine": null,
+      "schema": null,
+      "summary_en": "Cataloged protocol spec: maps Inputs -> Activities -> Outputs -> Outcomes -> Impact while explicitly auditing Output-vs-Outcome conflation, hidden causal assumptions, external factors, and falsification metrics.",
+      "summary_ko": "카탈로그 규격(v2.2 예정): 투입->활동->산출(Output)->성과(Outcome)->영향 5단 사슬을 설계하고 산출물과 진짜 성과의 혼동 및 암묵적 전제를 분리·감사합니다.",
+      "core_output_en": "5-stage Logic Model matrix with causal assumptions and falsification metrics per link.",
+      "core_output_ko": "단계별 인과 전제와 반증 지표가 명시된 5단 논리모형 표.",
+      "four_lab_roles": {
+        "claude": "Beneficiary-felt outcome validation",
+        "codex": "Output-vs-Outcome conflation audit and measurement feasibility",
+        "grok": "Exposing naive causal leaps and unstated external dependencies",
+        "gemini": "Initial 5-stage logic chain synthesis"
+      },
+      "triggers_en": ["logic model", "theory of change", "output vs outcome", "program evaluation", "impact chain", "business case logic", "deliverables vs value"],
+      "triggers_ko": ["논리모형", "산출과 성과", "투입 산출 성과", "사업 타당성", "성과 논리", "변화이론", "프로그램 평가"],
+      "anti_triggers": [
+        "Ongoing multi-perspective operational dashboarding (use bsc)",
+        "Unstructured exploratory root-cause mapping (use soda)"
+      ],
+      "confusion_pair": "BSC (ongoing 4-perspective organizational dashboard) vs Logic Model (single-initiative Input->Outcome chain)",
+      "cost_tier": "low"
+    },
+    {
+      "id": "cta",
+      "number": 8,
+      "function": "extract",
+      "function_label_en": "Knowledge Extraction",
+      "function_label_ko": "지식 추출",
+      "name_en": "Cognitive Task Analysis (CTA — CDM/ACTA)",
+      "name_ko": "인지적 과업분석 (CTA)",
+      "academic_origin": "Crandall, Klein & Hoffman (2006)",
+      "phase": "v2.2",
+      "implementation_status": "spec_only",
+      "cli_runnable": false,
+      "cli_command": null,
+      "math_engine": null,
+      "schema": null,
+      "summary_en": "Cataloged protocol spec: extracts tacit expertise via 4-sweep Critical Decision Method (CDM) incident probing (incident -> timeline -> decision cue probes -> what-if) to produce operational checklists and anchor locks.",
+      "summary_ko": "카탈로그 규격(v2.2 예정): 구체적 난제 사건을 CDM 4단계 스윕으로 복기해 숙련가의 암묵지 단서·체크리스트·불변 앵커를 추출합니다.",
+      "core_output_en": "Critical decision cue table, novice-vs-expert trap guide, and draft SOP/checklist rules.",
+      "core_output_ko": "핵심 결정 단서표, 초보자 함정 가이드, 체크리스트/규칙 초안.",
+      "four_lab_roles": {
+        "claude": "Nuanced 4-sweep CDM interviewer eliciting tacit cues",
+        "codex": "Edge-case What-If probe designer and failure-boundary extractor",
+        "grok": "Challenging unspoken domain folklore and unexamined habits",
+        "gemini": "Structuring extracted cues into draft rules/checklists (never auto-mutating canonical rules)"
+      },
+      "triggers_en": ["cta", "cdm", "tacit knowledge", "expert interview", "extract rules", "sop from incident", "critical decision", "checklist extraction", "onboarding expert"],
+      "triggers_ko": ["인지적 과업분석", "암묵지", "노하우 추출", "숙련가 인터뷰", "체크리스트 추출", "결정 단서", "사건 복기"],
+      "anti_triggers": [
+        "Standard post-project variance review (use aar)",
+        "Quantitative schedule/budget forecasting (use idea or rcf)"
+      ],
+      "confusion_pair": "AAR (post-execution plan-vs-actual variance) vs CTA (deep cognitive cue extraction from expert incidents)",
+      "cost_tier": "low"
+    },
+    {
+      "id": "idea",
+      "number": 9,
+      "function": "deliberate",
+      "function_label_en": "Judgment Synthesis & Forecasting",
+      "function_label_ko": "판단 종합 · 예측",
+      "name_en": "IDEA Protocol (4-Point Elicitation)",
+      "name_ko": "IDEA 프로토콜",
+      "academic_origin": "Hemming, Burgman & Hanea (2018)",
+      "phase": "v2.1",
+      "implementation_status": "cli_runner",
+      "cli_runnable": true,
+      "cli_command": "dsuite run idea",
+      "math_engine": "idea",
+      "schema": "idea_schema.json",
+      "summary_en": "Investigate -> anonymized Discuss -> Estimate -> mathematical Aggregate using 4-point [low, best, high, confidence%] estimates standardized to an 80% credible interval.",
+      "summary_ko": "독립 4점 추정(최소/최선/최대/신뢰도%) -> 익명 근거 공유 -> 독립 재추정 -> Python 80% 신뢰구간 표준화 및 통계 결합을 수행합니다.",
+      "core_output_en": "Standardized 80% credible interval, mean/median/trimmed-mean point estimates, IQR spread, and Round 1->2 shift delta.",
+      "core_output_ko": "표준화 80% 신뢰구간, 평균/중앙값/절사평균 추정치, IQR 분산, 1->2라운드 변화량.",
+      "four_lab_roles": {
+        "claude": "Independent 4-point estimator highlighting organizational/UX friction tails",
+        "codex": "Independent 4-point estimator highlighting engineering/integration tails",
+        "grok": "Independent 4-point estimator widening overconfident bounds",
+        "gemini": "Independent 4-point estimator and neutral Discuss-phase summary (math strictly in Python)"
+      },
+      "triggers_en": ["estimate", "forecast", "probability", "how long", "how much", "confidence interval", "timeline range", "budget range", "idea protocol", "quantify"],
+      "triggers_ko": ["정량 예측", "신뢰구간", "소요 기간 추정", "확률 추정", "비용 추정", "4점 추정", "예산 범위", "일정 추정"],
+      "anti_triggers": [
+        "Qualitative strategy design or architecture tradeoffs (use delphi or di)",
+        "When exact historical reference-class data alone answers the question (pair with rcf)"
+      ],
+      "confusion_pair": "Delphi (qualitative consensus) and RCF (outside-view historical base-rate uplift)",
+      "cost_tier": "medium"
+    },
+    {
+      "id": "rcf",
+      "number": 10,
+      "function": "deliberate",
+      "function_label_en": "Judgment Synthesis & Forecasting",
+      "function_label_ko": "판단 종합 · 예측",
+      "name_en": "Reference Class Forecasting (RCF)",
+      "name_ko": "참조집단 예측법 (RCF)",
+      "academic_origin": "Kahneman & Tversky (1979); Flyvbjerg (2006)",
+      "phase": "v2.2",
+      "implementation_status": "cli_calculator",
+      "cli_runnable": false,
+      "cli_command": "dsuite aar rcf",
+      "math_engine": null,
+      "schema": null,
+      "summary_en": "CLI statistical calculator (`dsuite aar rcf`): counters Inside-View planning fallacy by anchoring budget and schedule estimates to Outside-View empirical distributions from local AAR ledgers (P50/P80 uplift with minimum sample checks).",
+      "summary_ko": "CLI 통계 계산기(`dsuite aar rcf`): 로컬 AAR 실적 원장의 외부 관점 P50/P80 분포(최소 표본 검증 포함)로 예산·일정의 낙관 편향을 보정합니다.",
+      "core_output_en": "Reference class distribution, P50/P80 uplift buffers, and sample-sufficiency warning when n < 3.",
+      "core_output_ko": "참조집단 실적 분포, P50/P80 보정 버퍼, 표본 부족(n < 3) 경고.",
+      "four_lab_roles": {
+        "claude": "Auditing whether the selected reference class is truly comparable",
+        "codex": "Computing uplift buffers and verifying local AAR ledger actuals",
+        "grok": "Attacking 'this time is different' inside-view excuses",
+        "gemini": "Compiling cited benchmark distributions with strict anti-hallucination tags"
+      },
+      "triggers_en": ["reference class", "base rate", "outside view", "planning fallacy", "schedule overrun", "cost overrun", "uplift buffer", "historical actuals", "rcf"],
+      "triggers_ko": ["참조집단", "외부 관점", "계획 오류", "낙관 편향", "기준율", "일정 초과", "예산 보정", "과거 실적"],
+      "anti_triggers": [
+        "Fabricating fake benchmark statistics without local ledger or verifiable sources",
+        "Creative failure imagination for novel internal designs (use premortem)"
+      ],
+      "confusion_pair": "Pre-mortem (imaginative internal failure causes) vs RCF (empirical outside-view statistical calibration)",
+      "cost_tier": "low"
+    },
+    {
+      "id": "scenario_planning",
+      "number": 11,
+      "function": "structure",
+      "function_label_en": "Structuring & Strategic Planning",
+      "function_label_ko": "구조화 · 전략기획",
+      "name_en": "Scenario Planning (2x2 Futures)",
+      "name_ko": "시나리오 플래닝",
+      "academic_origin": "RAND / Royal Dutch Shell (Wack, 1985; Schoemaker, 1995)",
+      "phase": "v2.2",
+      "implementation_status": "spec_only",
+      "cli_runnable": false,
+      "cli_command": null,
+      "math_engine": null,
+      "schema": null,
+      "summary_en": "Cataloged protocol spec: selects two high-impact, high-uncertainty axes to build 4 distinct future worlds (one quadrant per lab family), producing No-Regret Moves, Contingent Options, and Leading Indicator Tripwires.",
+      "summary_ko": "카탈로그 규격(v2.2 예정): 고영향·고불확실 핵심 축 2개로 2x2=4개 미래 세계를 4진영에 1사분면씩 심화해 무후회 전략, 조건부 옵션, 선행지표 트리거를 도출합니다.",
+      "core_output_en": "2x2 scenario matrix, No-Regret moves, Contingent options, and observable Leading Indicator tripwires.",
+      "core_output_ko": "2x2 시나리오 매트릭스, 무후회 전략, 조건부 옵션, 선행지표 트리거 대시보드.",
+      "four_lab_roles": {
+        "claude": "Quadrant 1 deep narrative + human/ecosystem adaptation dynamics",
+        "codex": "Quadrant 2 deep narrative + technical/operational contingency design",
+        "grok": "Quadrant 3 deep narrative + disruptive/tail-shock scenario",
+        "gemini": "Quadrant 4 narrative + cross-quadrant No-Regret moves and tripwire synthesis"
+      },
+      "triggers_en": ["scenario planning", "2x2", "future worlds", "macro uncertainty", "no-regret", "contingent options", "tripwires", "leading indicators", "long-term roadmap"],
+      "triggers_ko": ["시나리오 플래닝", "미래 시나리오", "불확실성 축", "무후회 전략", "선행지표", "중장기 전략", "2x2 시나리오"],
+      "anti_triggers": [
+        "Short-term point/interval numeric forecast (use idea)",
+        "Immediate technical failure mode checklist (use premortem or fmea)"
+      ],
+      "confusion_pair": "IDEA (numeric probability/range forecast) vs Scenario Planning (structural divergence across 4 qualitative futures)",
+      "cost_tier": "medium"
+    },
+    {
+      "id": "premortem",
+      "number": 12,
+      "function": "challenge",
+      "function_label_en": "Adversarial Critique & Risk Verification",
+      "function_label_ko": "비판 · 위험 검증",
+      "name_en": "Pre-mortem (Prospective Hindsight)",
+      "name_ko": "사전부검법",
+      "academic_origin": "Gary Klein (2007)",
+      "phase": "v2.1",
+      "implementation_status": "cli_runner",
+      "cli_runnable": true,
+      "cli_command": "dsuite run premortem",
+      "math_engine": null,
+      "schema": "premortem_schema.json",
+      "summary_en": "Assumes the project has already failed catastrophically in the future and elicits independent failure obituaries from distinct labs with WYSIATI blind-spot prompts, 6-bias circuit-breakers, and longitudinal history diffs.",
+      "summary_ko": "프로젝트가 미래에 이미 처참히 실패했다고 가정하고 4진영이 독립 실패 부고서를 작성해 숨은 맹점·WYSIATI·6대 편향 차단 및 시계열 스냅샷 비교를 수행합니다.",
+      "core_output_en": "Multi-lens failure obituaries, early warning signals, preventive actions, bias audit, and history diff.",
+      "core_output_ko": "다중 렌즈 실패 부고서, 조기 경보 신호, 예방 조치, 6대 편향 점검, 시계열 변화 Diff.",
+      "four_lab_roles": {
+        "claude": "Operator fatigue / UX abandonment failure obituary",
+        "codex": "Architecture / operational / reliability collapse obituary",
+        "grok": "Uncomfortable-truth / core-assumption failure obituary",
+        "gemini": "Ecosystem drift / long-term maintenance failure obituary & clustering"
+      },
+      "triggers_en": ["premortem", "pre-mortem", "failure obituary", "how could this fail", "blind spots", "before launch", "risk discovery", "prospective hindsight"],
+      "triggers_ko": ["사전부검", "실패 시나리오", "망할 이유", "실패 부고", "착수 전 리스크", "맹점 발굴", "사전 위험 점검"],
+      "anti_triggers": [
+        "Post-execution incident review (use aar)",
+        "Pure quantitative S/O/D ranking without needing new failure discovery (use fmea directly)",
+        "Trivial low-risk tasks"
+      ],
+      "confusion_pair": "FMEA (systematic S/O/D prioritization into H/M/L) — best chained as premortem -> fmea",
+      "cost_tier": "medium"
+    },
+    {
+      "id": "fmea",
+      "number": 13,
+      "function": "challenge",
+      "function_label_en": "Adversarial Critique & Risk Verification",
+      "function_label_ko": "비판 · 위험 검증",
+      "name_en": "FMEA (AIAG-VDA 2019 Action Priority)",
+      "name_ko": "고장형태 및 영향분석 (FMEA)",
+      "academic_origin": "AIAG & VDA (2019) First Edition FMEA Handbook",
+      "phase": "v2.1",
+      "implementation_status": "cli_runner",
+      "cli_runnable": true,
+      "cli_command": "dsuite run fmea",
+      "math_engine": "fmea",
+      "schema": "fmea_schema.json",
+      "summary_en": "Decomposes failure modes, effects, and causes, aggregates independent S/O/D scores conservatively (max/upper-quartile S, median O/D), and computes exact official AIAG-VDA 2019 1st Edition Action Priority (H/M/L) across all 1,000 combinations.",
+      "summary_ko": "고장형태·영향·원인을 분해하고 보수적 심각도(max/상위사분위 S) + 중앙값 O/D로 집계한 뒤 공식 AIAG-VDA 2019 초판 1,000칸 Action Priority(H/M/L)를 결정론 산출합니다.",
+      "core_output_en": "Sorted FMEA register ordered by official AIAG-VDA 2019 AP (H>M>L), Severity, and auxiliary RPN, with preventive/detection controls.",
+      "core_output_ko": "공식 AIAG-VDA 2019 AP(H>M>L) -> 심각도 S -> 보조 RPN 순 정렬 고장형태 대장 및 예방/검출 조치표.",
+      "four_lab_roles": {
+        "claude": "Independent S/O/D rater emphasizing user/safety severity",
+        "codex": "Failure mode table author and independent technical S/O/D rater",
+        "grok": "Independent S/O/D rater auditing detection blind spots (high D)",
+        "gemini": "Mitigation synthesis on Python-computed AP=H and AP=M items"
+      },
+      "triggers_en": ["fmea", "failure mode", "action priority", "rpn", "severity occurrence detection", "risk register", "risk prioritization", "reliability engineering", "safety critical"],
+      "triggers_ko": ["고장형태", "영향분석", "위험 우선순위", "심각도 발생도 검출도", "리스크 매트릭스", "신뢰성 분석", "치명 장애 차단"],
+      "anti_triggers": [
+        "Open-ended strategic direction choice (use di or delphi)",
+        "Simple single bug triage with obvious root cause"
+      ],
+      "confusion_pair": "Pre-mortem (divergent failure storytelling) vs FMEA (convergent S/O/D prioritization into H/M/L)",
+      "cost_tier": "medium"
+    },
+    {
+      "id": "bsc",
+      "number": 14,
+      "function": "structure",
+      "function_label_en": "Structuring & Strategic Planning",
+      "function_label_ko": "구조화 · 전략기획",
+      "name_en": "Balanced Scorecard (BSC)",
+      "name_ko": "균형성과표 (BSC)",
+      "academic_origin": "Kaplan & Norton (1992)",
+      "phase": "v2.2",
+      "implementation_status": "spec_only",
+      "cli_runnable": false,
+      "cli_command": null,
+      "math_engine": null,
+      "schema": null,
+      "summary_en": "Cataloged protocol spec: balances strategy metrics across 4 perspectives (Financial/Resource, Customer/Beneficiary, Internal Process, Learning & Growth), capped at <=2 KPIs per perspective to avoid measurement fatigue and Goodhart gaming.",
+      "summary_ko": "카탈로그 규격(v2.2 예정): 재무/자원, 고객/수혜자, 내부 프로세스, 학습과 성장 4대 관점의 균형 지표를 관점당 최대 2개로 제한 설계하고 지표 악용을 감사합니다.",
+      "core_output_en": "4-perspective KPI scorecard (4-8 metrics max) with leading/lagging tags, measurement cost, and gaming risks.",
+      "core_output_ko": "선행/후행 태그, 측정 비용, 지표 악용 리스크가 명시된 4관점 균형 KPI 표(최대 8개).",
+      "four_lab_roles": {
+        "claude": "Auditing operator measurement fatigue and beneficiary perspective",
+        "codex": "Automatable telemetry design and Goodhart's Law gaming attacks",
+        "grok": "Challenging vanity metrics and perverse incentives",
+        "gemini": "4-perspective strategy-to-metric alignment draft"
+      },
+      "triggers_en": ["bsc", "balanced scorecard", "kpi", "metrics dashboard", "4 perspectives", "goodhart", "okr metrics", "performance scorecard"],
+      "triggers_ko": ["균형성과표", "핵심성과지표", "KPI 설계", "계기판", "4관점 지표", "측정 지표", "성과 관리"],
+      "anti_triggers": [
+        "Single project causal impact chain (use logic_model)",
+        "Creating 20+ vanity KPIs that increase operator fatigue"
+      ],
+      "confusion_pair": "Logic Model (single-initiative Input->Outcome chain) vs BSC (ongoing 4-perspective balanced scorecard)",
+      "cost_tier": "low"
+    },
+    {
+      "id": "aar",
+      "number": 15,
+      "function": "learn",
+      "function_label_en": "Knowledge Accumulation & Learning",
+      "function_label_ko": "지식 축적 · 학습",
+      "name_en": "After Action Review (AAR)",
+      "name_ko": "사후검토법 (AAR)",
+      "academic_origin": "US Army; Tannenbaum & Cerasoli (2013) meta-analysis (d=0.67)",
+      "phase": "v2.1",
+      "implementation_status": "cli_runner",
+      "cli_runnable": true,
+      "cli_command": "dsuite run aar",
+      "math_engine": null,
+      "schema": "aar_schema.json",
+      "summary_en": "Non-punitive 4-question post-execution debrief (Intended -> Actual -> Why Variance -> Sustain/Improve) written to a persistent JSONL ledger that feeds future RCF reference classes and draft CTA rules.",
+      "summary_ko": "실행 완료 후 비처벌적 4대 질문(목표·실제·차이원인·유지/개선)을 원장(aar_ledger.jsonl)에 누적해 다음 RCF 참조집단과 CTA 체크리스트 초안으로 환류합니다.",
+      "core_output_en": "Structured 4-question AAR record appended to aar_ledger.jsonl plus draft proposed rules (never auto-applied).",
+      "core_output_ko": "aar_ledger.jsonl에 누적된 4대 질문 사후검토 레코드 및 승인 대기 규칙 초안.",
+      "four_lab_roles": {
+        "claude": "Root-cause variance reflection and behavioral/UX lessons",
+        "codex": "Technical variance analysis and actual-vs-planned metrics extraction",
+        "grok": "Auditing whether a dismissed minority opinion proved right",
+        "gemini": "Log-to-plan diff compilation and structured ledger record authoring"
+      },
+      "triggers_en": ["aar", "after action", "postmortem", "post-mortem", "retrospective", "lessons learned", "what actually happened", "debrief", "variance review"],
+      "triggers_ko": ["사후검토", "회고", "포스트모템", "실행 결과 복기", "교훈 정리", "계획 대비 실적", "실적 원장"],
+      "anti_triggers": [
+        "Pre-launch failure imagination before execution (use premortem)",
+        "Auto-mutating canonical project rules or security guards without human review"
+      ],
+      "confusion_pair": "Pre-mortem (before execution) vs AAR (after execution, feeding empirical actuals back into RCF)",
+      "cost_tier": "low"
+    }
+  ]
+}

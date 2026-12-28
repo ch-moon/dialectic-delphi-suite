@@ -1,0 +1,32 @@
+{
+  "name": "dialectic-delphi-suite",
+  "version": "2.1.0",
+  "description": "Deterministic BYOS multi-model decision science suite: 15 frameworks (10 CLI-runnable methods + 1 RCF calculator + 4 cataloged specs) across 4+1 isolated local AI CLIs (Claude, Codex, Antigravity/Gemini, Cursor/Grok, native xAI Grok CLI), version-matched progressive guides, CLI-enforced pipeline Decision Gates, and zero external Python dependencies.",
+  "author": {
+    "name": "Dialectic & Delphi Suite Contributors",
+    "url": "https://github.com/ch-moon/dialectic-delphi-suite"
+  },
+  "homepage": "https://github.com/ch-moon/dialectic-delphi-suite",
+  "repository": "https://github.com/ch-moon/dialectic-delphi-suite",
+  "license": "MIT",
+  "keywords": [
+    "decision-science",
+    "delphi",
+    "dialectic",
+    "ahp",
+    "fmea",
+    "premortem",
+    "soda",
+    "idea-protocol",
+    "ngt",
+    "multi-model",
+    "claude",
+    "codex",
+    "gemini",
+    "grok",
+    "grok-cli",
+    "orca",
+    "decision-gates",
+    "skills"
+  ]
+}

@@ -1,0 +1,100 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "PremortemObituary",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "lens_name",
+    "time_horizon",
+    "obituary_headline",
+    "failure_causes",
+    "evidence_checked",
+    "limitations",
+    "wysiati",
+    "bias_circuit_breaker"
+  ],
+  "properties": {
+    "lens_name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Independent failure perspective (e.g., ux_burnout, architecture_collapse, contrarian_truth, ecosystem_drift)."
+    },
+    "time_horizon": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Prospective hindsight horizon (e.g., '6 months post-launch', '1 year later')."
+    },
+    "obituary_headline": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Vivid headline assuming the initiative has already failed catastrophically."
+    },
+    "failure_causes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "cause",
+          "mechanism",
+          "early_warning_signal",
+          "preventive_action",
+          "severity_estimate",
+          "confidence_level"
+        ],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "cause": { "type": "string", "minLength": 1 },
+          "mechanism": { "type": "string", "minLength": 1 },
+          "early_warning_signal": { "type": "string", "minLength": 1 },
+          "preventive_action": { "type": "string", "minLength": 1 },
+          "severity_estimate": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10,
+            "description": "Initial severity hint (1..10) feeding downstream FMEA."
+          },
+          "confidence_level": {
+            "type": "string",
+            "enum": ["grounded_in_evidence", "needs_verification", "assumption"]
+          }
+        }
+      }
+    },
+    "evidence_checked": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "limitations": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "wysiati": {
+      "type": "string",
+      "minLength": 1,
+      "description": "What You See Is All There Is: missing perspectives, silent stakeholders, or unseen systemic risks."
+    },
+    "bias_circuit_breaker": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "self_interest_bias",
+        "affect_heuristic",
+        "groupthink_sunflower",
+        "saliency_availability",
+        "confirmation_anchoring",
+        "overconfidence_planning_fallacy"
+      ],
+      "properties": {
+        "self_interest_bias": { "type": "string" },
+        "affect_heuristic": { "type": "string" },
+        "groupthink_sunflower": { "type": "string" },
+        "saliency_availability": { "type": "string" },
+        "confirmation_anchoring": { "type": "string" },
+        "overconfidence_planning_fallacy": { "type": "string" }
+      }
+    }
+  }
+}

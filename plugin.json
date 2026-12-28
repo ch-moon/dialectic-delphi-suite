@@ -1,0 +1,18 @@
+{
+  "name": "dialectic-delphi-suite",
+  "displayName": "Dialectic & Delphi Suite",
+  "version": "2.1.0",
+  "description": "Deterministic BYOS multi-model decision science suite: 15 frameworks (10 CLI-runnable methods + 1 RCF calculator + 4 cataloged specs) across 4+1 isolated local AI CLIs (Claude, Codex, Antigravity/Gemini, Cursor/Grok, native xAI Grok CLI), version-matched guides, CLI-enforced pipeline Decision Gates, and zero external Python dependencies.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Dialectic & Delphi Suite Contributors",
+    "url": "https://github.com/ch-moon/dialectic-delphi-suite"
+  },
+  "homepage": "https://github.com/ch-moon/dialectic-delphi-suite",
+  "repository": "https://github.com/ch-moon/dialectic-delphi-suite",
+  "suggestedPrompts": [
+    "Route this decision through dsuite and run a 4-family blind Delphi panel with Claude, Codex, Grok, and Gemini Chair",
+    "Run the Dialectic Goal Loop (딸깍 플로우) on this proposal until Red Team and Beneficiary Persona criteria converge",
+    "Run a gated Pre-mortem -> FMEA Action Priority check (--gate) or delegate a read-only audit to Claude Opus 5.6"
+  ]
+}

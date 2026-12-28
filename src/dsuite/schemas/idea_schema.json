@@ -1,0 +1,85 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "IDEAFourPointEstimate",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "expert_id",
+    "round_number",
+    "question",
+    "unit",
+    "low",
+    "best",
+    "high",
+    "confidence",
+    "rationale_low",
+    "rationale_high",
+    "rationale_best",
+    "confidence_level",
+    "evidence_checked",
+    "limitations",
+    "wysiati"
+  ],
+  "properties": {
+    "expert_id": { "type": "string", "minLength": 1 },
+    "round_number": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2,
+      "description": "1 = Investigate (independent), 2 = Estimate (post-anonymized Discuss)."
+    },
+    "question": { "type": "string", "minLength": 1 },
+    "unit": { "type": "string", "minLength": 1 },
+    "low": {
+      "type": "number",
+      "description": "Plausible lower bound (must satisfy low <= best <= high)."
+    },
+    "best": {
+      "type": "number",
+      "description": "Best point estimate (must satisfy low <= best <= high)."
+    },
+    "high": {
+      "type": "number",
+      "description": "Plausible upper bound (must satisfy low <= best <= high)."
+    },
+    "confidence": {
+      "type": "number",
+      "minimum": 1.0,
+      "maximum": 99.9,
+      "description": "Subjective probability (%) that the true value falls within [low, high]."
+    },
+    "rationale_low": {
+      "type": "string",
+      "description": "Why the true value could be as low as `low` (counter-anchoring)."
+    },
+    "rationale_high": {
+      "type": "string",
+      "description": "Why the true value could be as high as `high` (counter-overconfidence)."
+    },
+    "rationale_best": {
+      "type": "string",
+      "description": "Primary basis for the `best` estimate."
+    },
+    "stance_shift_reason": {
+      "type": "string",
+      "description": "Required in Round 2 whenever estimates changed from Round 1; must cite new evidence or peer argument."
+    },
+    "confidence_level": {
+      "type": "string",
+      "enum": ["grounded_in_evidence", "needs_verification", "assumption"]
+    },
+    "evidence_checked": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "limitations": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "wysiati": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Unknown tail factors or external base rates missing from this quantitative estimate."
+    }
+  }
+}

@@ -1,0 +1,447 @@
+"""FMEA (Official AIAG-VDA 2019 1st Edition Action Priority & legacy RPN) deterministic engine.
+
+Implements the exact published AIAG & VDA FMEA Handbook (1st Edition, June 2019)
+Action Priority (AP) lookup table for DFMEA and PFMEA across all 1,000 (S, O, D)
+combinations, eliminating the legacy RPN trap where high-severity failures are
+masked by low-severity, higher-product annoyances.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+import statistics
+from typing import Any, Dict, List, Mapping, Optional, Sequence
+
+AP_ORDER: Dict[str, int] = {"H": 0, "M": 1, "L": 2}
+
+# Official AIAG & VDA FMEA Handbook (1st Edition, June 2019)
+# "Action Priority (AP) for DFMEA and PFMEA" — identical for DFMEA and PFMEA.
+# Band axes:
+#   Severity (S):   "9-10", "7-8", "4-6", "2-3", "1"
+#   Occurrence (O): "8-10", "6-7", "4-5", "2-3", "1"
+#   Detection (D):  "7-10", "5-6", "2-4", "1"
+AIAG_VDA_2019_AP_TABLE: Dict[str, Dict[str, Dict[str, str]]] = {
+    "9-10": {
+        "8-10": {"7-10": "H", "5-6": "H", "2-4": "H", "1": "H"},
+        "6-7":  {"7-10": "H", "5-6": "H", "2-4": "H", "1": "H"},
+        "4-5":  {"7-10": "H", "5-6": "H", "2-4": "H", "1": "M"},
+        "2-3":  {"7-10": "H", "5-6": "M", "2-4": "L", "1": "L"},
+        "1":    {"7-10": "L", "5-6": "L", "2-4": "L", "1": "L"},
+    },
+    "7-8": {
+        "8-10": {"7-10": "H", "5-6": "H", "2-4": "H", "1": "H"},
+        "6-7":  {"7-10": "H", "5-6": "H", "2-4": "H", "1": "M"},
+        "4-5":  {"7-10": "H", "5-6": "M", "2-4": "M", "1": "M"},
+        "2-3":  {"7-10": "M", "5-6": "M", "2-4": "L", "1": "L"},
+        "1":    {"7-10": "L", "5-6": "L", "2-4": "L", "1": "L"},
+    },
+    "4-6": {
+        "8-10": {"7-10": "H", "5-6": "H", "2-4": "M", "1": "M"},
+        "6-7":  {"7-10": "M", "5-6": "M", "2-4": "M", "1": "L"},
+        "4-5":  {"7-10": "M", "5-6": "L", "2-4": "L", "1": "L"},
+        "2-3":  {"7-10": "L", "5-6": "L", "2-4": "L", "1": "L"},
+        "1":    {"7-10": "L", "5-6": "L", "2-4": "L", "1": "L"},
+    },
+    "2-3": {
+        "8-10": {"7-10": "M", "5-6": "M", "2-4": "L", "1": "L"},
+        "6-7":  {"7-10": "L", "5-6": "L", "2-4": "L", "1": "L"},
+        "4-5":  {"7-10": "L", "5-6": "L", "2-4": "L", "1": "L"},
+        "2-3":  {"7-10": "L", "5-6": "L", "2-4": "L", "1": "L"},
+        "1":    {"7-10": "L", "5-6": "L", "2-4": "L", "1": "L"},
+    },
+    "1": {
+        "8-10": {"7-10": "L", "5-6": "L", "2-4": "L", "1": "L"},
+        "6-7":  {"7-10": "L", "5-6": "L", "2-4": "L", "1": "L"},
+        "4-5":  {"7-10": "L", "5-6": "L", "2-4": "L", "1": "L"},
+        "2-3":  {"7-10": "L", "5-6": "L", "2-4": "L", "1": "L"},
+        "1":    {"7-10": "L", "5-6": "L", "2-4": "L", "1": "L"},
+    },
+}
+
+_UNICODE_OP_TRANSLATION = str.maketrans({
+    "≤": "<=",
+    "≥": ">=",
+    "≠": "!=",
+    "＜": "<",
+    "＞": ">",
+    "＝": "=",
+    "−": "-",
+    "＋": "+",
+    "％": "%",
+})
+_STANDALONE_BANG_RE = re.compile(r"!(?!=)")
+# Keep decimal dots between digits (0.05 != 0.5) while stripping sentence/decorative dots
+_NON_DECIMAL_DOT_RE = re.compile(r"(?<!\d)\.(?!\d)|\.(?!\d)|(?<!\d)\.")
+_NORM_NAME_RE = re.compile(r"[^\w\s.<>=!+\-%]+", flags=re.UNICODE)
+_OP_TOKEN_RE = re.compile(r"(<=|>=|!=|==|[<>=+\-%])")
+_CMP_OP_RE = re.compile(r"(<=|>=|!=|==|[<>=])")
+# Extract signed decimal numbers from raw text BEFORE stripping dots or padding minus signs
+_SIGNED_NUM_RE = re.compile(r"(?<![A-Za-z0-9_.])-?\d+(?:\.\d+)?")
+_SI_UNIT_RE = re.compile(
+    r"(?<![A-Za-z])(MW|mW|kW|GW|TW|kB|kb|MB|Mb|GB|Gb|TB|Tb|Ms|ms|MHz|mHz|kHz|GHz|mA|MA|kA|mV|MV|kV)(?![A-Za-z])"
+)
+_PROSE_CMP_SUBS: Sequence[tuple[re.Pattern[str], str]] = (
+    (re.compile(r"(?<![A-Za-z0-9])(?:greater\s+than\s+or\s+equal\s+to|at\s+least)(?![A-Za-z0-9])", re.IGNORECASE), " >= "),
+    (re.compile(r"(?<![A-Za-z0-9])(?:less\s+than\s+or\s+equal\s+to|at\s+most)(?![A-Za-z0-9])", re.IGNORECASE), " <= "),
+    (re.compile(r"(?<![A-Za-z0-9])(?:greater\s+than|more\s+than|exceeds|exceeding|above|over)(?![A-Za-z0-9])", re.IGNORECASE), " > "),
+    (re.compile(r"(?<![A-Za-z0-9])(?:less\s+than|fewer\s+than|below|under)(?![A-Za-z0-9])", re.IGNORECASE), " < "),
+)
+_NEGATION_EN_RE = re.compile(r"(?<![A-Za-z0-9])(?:not|no|never|without|cannot|can't|won't|don't|doesn't|isn't|aren't)(?![A-Za-z0-9])", flags=re.IGNORECASE)
+_NEGATION_KO_RE = re.compile(r"(?<![가-힣])안(?![가-힣])|안\s*(?:됨|함|되)|(?<![가-힣])미(?=[가-힣])|없")
+_WS_RE = re.compile(r"\s+")
+_FMEA_STOP_TOKENS: frozenset[str] = frozenset({
+    "a", "an", "the", "of", "in", "on", "to", "for", "or", "and", "by", "with", "at", "is", "are", "be",
+    "failure", "error", "issue", "bug", "risk", "problem", "fault", "mode", "defect",
+})
+
+
+def _validate_sod(name: str, val: Any) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{name} must be an integer in 1..10, got {val!r} ({type(val).__name__})")
+    if not (1 <= val <= 10):
+        raise ValueError(f"{name} must be in 1..10, got {val}")
+    return val
+
+
+def _severity_band(s: int) -> str:
+    if s >= 9:
+        return "9-10"
+    if s >= 7:
+        return "7-8"
+    if s >= 4:
+        return "4-6"
+    if s >= 2:
+        return "2-3"
+    return "1"
+
+
+def _occurrence_band(o: int) -> str:
+    if o >= 8:
+        return "8-10"
+    if o >= 6:
+        return "6-7"
+    if o >= 4:
+        return "4-5"
+    if o >= 2:
+        return "2-3"
+    return "1"
+
+
+def _detection_band(d: int) -> str:
+    if d >= 7:
+        return "7-10"
+    if d >= 5:
+        return "5-6"
+    if d >= 2:
+        return "2-4"
+    return "1"
+
+
+def fmea_rpn(s: int, o: int, d: int) -> int:
+    """Compute legacy Risk Priority Number (S * O * D) as a secondary tiebreaker only."""
+    sv = _validate_sod("S", s)
+    ov = _validate_sod("O", o)
+    dv = _validate_sod("D", d)
+    return sv * ov * dv
+
+
+def fmea_action_priority(s: int, o: int, d: int) -> str:
+    """Return the exact official AIAG-VDA (2019, 1st Ed.) FMEA Action Priority ('H', 'M', or 'L').
+
+    Looks up the validated (S, O, D) tuple directly in ``AIAG_VDA_2019_AP_TABLE``.
+    """
+    sv = _validate_sod("S", s)
+    ov = _validate_sod("O", o)
+    dv = _validate_sod("D", d)
+    return AIAG_VDA_2019_AP_TABLE[_severity_band(sv)][_occurrence_band(ov)][_detection_band(dv)]
+
+
+def _extract_rating_list(row: Mapping[str, Any], keys: Sequence[str], name: str) -> List[int]:
+    """Extract and strictly validate integer S/O/D rating(s) WITHOUT coercive int() casting."""
+    for key in keys:
+        if key in row and row[key] is not None:
+            raw = row[key]
+            if isinstance(raw, (list, tuple)):
+                if not raw:
+                    raise ValueError(f"Empty rating list for {name}")
+                return [_validate_sod(name, x) for x in raw]
+            return [_validate_sod(name, raw)]
+    raise KeyError(f"Missing {name} rating in FMEA row: {dict(row)}")
+
+
+def _round_half_up_clamped(val: float) -> int:
+    return min(10, max(1, int(math.floor(val + 0.5))))
+
+
+def _aggregate_severity(values: Sequence[int], policy: str) -> int:
+    ordered = sorted(values)
+    if policy == "max":
+        return ordered[-1]
+    if policy == "upper_quartile":
+        idx = int(math.ceil(0.75 * (len(ordered) - 1)))
+        return ordered[idx]
+    raise ValueError(f"severity_policy must be 'max' or 'upper_quartile', got {policy!r}")
+
+
+def _canonicalize_prose_comparisons(text: str) -> str:
+    out = (text or "").translate(_UNICODE_OP_TRANSLATION).strip()
+    for pat, repl in _PROSE_CMP_SUBS:
+        out = pat.sub(repl, out)
+    return out
+
+
+def _normalize_failure_mode_name(name: str) -> str:
+    translated = _canonicalize_prose_comparisons(name)
+    cleaned = _STANDALONE_BANG_RE.sub(" ", translated.lower())
+    cleaned = _NON_DECIMAL_DOT_RE.sub(" ", cleaned)
+    cleaned = _NORM_NAME_RE.sub(" ", cleaned)
+    cleaned = _OP_TOKEN_RE.sub(r" \1 ", cleaned)
+    return _WS_RE.sub(" ", cleaned).strip()
+
+
+def _extract_si_units(text: str) -> List[str]:
+    return _SI_UNIT_RE.findall(text or "")
+
+
+def _has_negation(text: str) -> bool:
+    return bool(_NEGATION_EN_RE.search(text) or _NEGATION_KO_RE.search(text))
+
+
+def fmea_names_compatible(canonical_name: str, submitted_name: str) -> bool:
+    """Return True if ``submitted_name`` plausibly describes the same failure mode as ``canonical_name``.
+
+    Guards against silent semantic merges across:
+    - Signed/decimal numeric value mismatches extracted from raw text (e.g. ``"0.05 MW"`` vs
+      ``"0.5 MW"``, ``"-10 °C"`` vs ``"10 °C"``, ``"온도 > 10"`` vs ``"온도 > 100"``)
+    - Comparison operator or negation polarity inversions (while recognizing prose comparison
+      synonyms like ``over``/``above``/``exceeds`` -> ``>``, ``under``/``below`` -> ``<``,
+      ``at least`` -> ``>=``, ``at most`` -> ``<=``)
+    - Case-sensitive SI unit mismatches (e.g. ``"1 MW"`` vs ``"1 mW"``, ``"10 kB"`` vs ``"10 kb"``)
+    - Unrelated descriptions (e.g. ``"Data loss"`` vs ``"Display typo"``, ``"DB failure"`` vs ``"UI failure"``)
+    """
+    raw_a_str = _canonicalize_prose_comparisons(canonical_name)
+    raw_b_str = _canonicalize_prose_comparisons(submitted_name)
+    norm_a = _normalize_failure_mode_name(raw_a_str)
+    norm_b = _normalize_failure_mode_name(raw_b_str)
+    if not norm_a and not norm_b:
+        return True
+    if not norm_a or not norm_b:
+        return False
+
+    # 1. Signed decimal numeric guard extracted from RAW text BEFORE dot/minus stripping
+    #    ("출력 > 0.05 MW" != "출력 > 0.5 MW", "온도 > -10 °C" != "온도 > 10 °C")
+    nums_a = [float(x) for x in _SIGNED_NUM_RE.findall(raw_a_str)]
+    nums_b = [float(x) for x in _SIGNED_NUM_RE.findall(raw_b_str)]
+    if nums_a and nums_b and nums_a != nums_b:
+        return False
+
+    # 2. Comparison operator guard (including normalized prose synonyms: over->'>', at least->'>=')
+    cmp_a = _CMP_OP_RE.findall(norm_a)
+    cmp_b = _CMP_OP_RE.findall(norm_b)
+    if (cmp_a or cmp_b) and cmp_a != cmp_b:
+        return False
+
+    # 3. Negation polarity guard ("not", "no", "never", "without", "안", "미", "없")
+    if _has_negation(raw_a_str) != _has_negation(raw_b_str):
+        return False
+
+    # 4. Case-sensitive SI unit guard ("MW" != "mW", "kB" != "kb", "Ms" != "ms", incl. Hangul-glued)
+    si_a = _extract_si_units(raw_a_str)
+    si_b = _extract_si_units(raw_b_str)
+    if (si_a or si_b) and si_a != si_b:
+        return False
+
+    if norm_a == norm_b:
+        return True
+
+    # Direct normalized word-bounded substring containment for sufficiently specific phrases
+    shorter, longer = (norm_a, norm_b) if len(norm_a) <= len(norm_b) else (norm_b, norm_a)
+    if len(shorter) >= 4 and re.search(rf"(?<!\w){re.escape(shorter)}(?!\w)", longer):
+        return True
+
+    raw_a = {t for t in norm_a.split(" ") if t}
+    raw_b = {t for t in norm_b.split(" ") if t}
+    toks_a = {t for t in raw_a if t not in _FMEA_STOP_TOKENS and len(t) >= 2} or raw_a
+    toks_b = {t for t in raw_b if t not in _FMEA_STOP_TOKENS and len(t) >= 2} or raw_b
+
+    overlap = toks_a & toks_b
+    if not overlap:
+        return False
+    overlap_ratio = len(overlap) / min(len(toks_a), len(toks_b))
+    return overlap_ratio >= 0.5
+
+
+def _extract_evaluator_id(row: Mapping[str, Any]) -> Optional[str]:
+    for key in ("evaluator_id", "expert_id", "expert", "provider"):
+        val = row.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def fmea_aggregate_ratings(
+    expert_rows: Sequence[Mapping[str, Any]],
+    severity_policy: str = "max",
+    expected_ids: Optional[Sequence[str]] = None,
+    strict_names: bool = True,
+    canonical_names: Optional[Mapping[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    """Aggregate independent multi-expert FMEA ratings and sort by AP (H>M>L), S, RPN.
+
+    Uses conservative Severity aggregation (``max`` by default, or ``upper_quartile``)
+    and median Occurrence / Detection so catastrophic risks are never averaged away.
+
+    Hardening invariants:
+    - Rejects non-integer S/O/D inputs (``bool``, ``float``, strings) via strict validation.
+    - When ``strict_names=True`` (default), verifies failure mode descriptions via
+      ``fmea_names_compatible()`` against ``canonical_names`` (when supplied) and across
+      rows sharing the same ID, raising ``ValueError`` on incompatible descriptions.
+    - When ``expected_ids`` is supplied, validates exact canonical ID coverage (no
+      unexpected IDs, no missing IDs, and per-evaluator complete unique coverage when
+      evaluator IDs are present on rows).
+    """
+    if severity_policy not in ("max", "upper_quartile"):
+        raise ValueError(f"severity_policy must be 'max' or 'upper_quartile', got {severity_policy!r}")
+
+    expected_set: Optional[set[str]] = None
+    if expected_ids is not None:
+        cleaned_expected = [str(eid).strip() for eid in expected_ids]
+        if any(not eid for eid in cleaned_expected):
+            raise ValueError("expected_ids must contain non-empty strings")
+        if len(set(cleaned_expected)) != len(cleaned_expected):
+            raise ValueError("expected_ids must not contain duplicates")
+        expected_set = set(cleaned_expected)
+
+    if not expert_rows:
+        if expected_set:
+            raise ValueError(f"Missing expected failure mode IDs: {sorted(expected_set)}")
+        return []
+
+    grouped: Dict[str, Dict[str, Any]] = {}
+    order_keys: List[str] = []
+    evaluator_seen_ids: Dict[str, set[str]] = {}
+
+    for idx, row in enumerate(expert_rows):
+        fm_id = str(row.get("id") or row.get("failure_mode_id") or "").strip()
+        raw_fm_name = str(row.get("failure_mode") or "").strip()
+        canon_name = str(canonical_names[fm_id]).strip() if (canonical_names and fm_id in canonical_names) else ""
+        fm_name = canon_name or raw_fm_name or fm_id or f"FM-{idx + 1:02d}"
+
+        if expected_set is not None:
+            if not fm_id:
+                raise ValueError(f"Row {idx} missing required canonical failure mode ID")
+            if fm_id not in expected_set:
+                raise ValueError(
+                    f"Unexpected failure mode ID {fm_id!r}; expected subset of {sorted(expected_set)}"
+                )
+
+        if strict_names and canon_name and raw_fm_name:
+            if not fmea_names_compatible(canon_name, raw_fm_name):
+                raise ValueError(
+                    f"Failure mode ID {fm_id!r} description mismatch: "
+                    f"canonical {canon_name!r} vs submitted {raw_fm_name!r}"
+                )
+
+        group_key = fm_id if fm_id else fm_name.lower()
+
+        eval_id = _extract_evaluator_id(row)
+        if eval_id is not None:
+            seen = evaluator_seen_ids.setdefault(eval_id, set())
+            if group_key in seen:
+                raise ValueError(
+                    f"Evaluator {eval_id!r} submitted duplicate rating for failure mode {group_key!r}"
+                )
+            seen.add(group_key)
+
+        s_vals = _extract_rating_list(row, ("S", "s", "severity", "S_ratings"), "S")
+        o_vals = _extract_rating_list(row, ("O", "o", "occurrence", "O_ratings"), "O")
+        d_vals = _extract_rating_list(row, ("D", "d", "detection", "D_ratings"), "D")
+
+        norm_name = _normalize_failure_mode_name(raw_fm_name) if raw_fm_name else ""
+
+        if group_key not in grouped:
+            order_keys.append(group_key)
+            grouped[group_key] = {
+                "id": fm_id or f"FM-{len(order_keys):02d}",
+                "failure_mode": fm_name,
+                "norm_failure_mode": _normalize_failure_mode_name(canon_name) if canon_name else norm_name,
+                "effect": str(row.get("effect", "")),
+                "cause": str(row.get("cause", "")),
+                "recommended_actions": [],
+                "s_vals": [],
+                "o_vals": [],
+                "d_vals": [],
+            }
+        else:
+            bucket = grouped[group_key]
+            if strict_names and norm_name:
+                if bucket["norm_failure_mode"] and not fmea_names_compatible(bucket["failure_mode"], raw_fm_name):
+                    raise ValueError(
+                        f"Failure mode ID {bucket['id']!r} has conflicting failure_mode names: "
+                        f"{bucket['failure_mode']!r} vs {raw_fm_name!r}"
+                    )
+                if not bucket["norm_failure_mode"]:
+                    bucket["failure_mode"] = raw_fm_name
+                    bucket["norm_failure_mode"] = norm_name
+
+        bucket = grouped[group_key]
+        bucket["s_vals"].extend(s_vals)
+        bucket["o_vals"].extend(o_vals)
+        bucket["d_vals"].extend(d_vals)
+        if not bucket["effect"] and row.get("effect"):
+            bucket["effect"] = str(row["effect"])
+        if not bucket["cause"] and row.get("cause"):
+            bucket["cause"] = str(row["cause"])
+        act = row.get("recommended_action")
+        if isinstance(act, str) and act.strip() and act.strip() not in bucket["recommended_actions"]:
+            bucket["recommended_actions"].append(act.strip())
+
+    if expected_set is not None:
+        missing_global = sorted(expected_set - set(grouped.keys()))
+        if missing_global:
+            raise ValueError(f"Missing expected failure mode IDs: {missing_global}")
+        for eval_id, seen in evaluator_seen_ids.items():
+            missing_eval = sorted(expected_set - seen)
+            if missing_eval:
+                raise ValueError(
+                    f"Evaluator {eval_id!r} omitted expected failure mode IDs: {missing_eval}"
+                )
+
+    results: List[Dict[str, Any]] = []
+    for key in order_keys:
+        b = grouped[key]
+        agg_s = _aggregate_severity(b["s_vals"], severity_policy)
+        agg_o = _round_half_up_clamped(statistics.median(b["o_vals"]))
+        agg_d = _round_half_up_clamped(statistics.median(b["d_vals"]))
+        rpn = fmea_rpn(agg_s, agg_o, agg_d)
+        ap = fmea_action_priority(agg_s, agg_o, agg_d)
+        results.append(
+            {
+                "id": b["id"],
+                "failure_mode": b["failure_mode"],
+                "effect": b["effect"],
+                "cause": b["cause"],
+                "S": agg_s,
+                "O": agg_o,
+                "D": agg_d,
+                "rpn": rpn,
+                "action_priority": ap,
+                "severity_policy": severity_policy,
+                "rating_count": len(b["s_vals"]),
+                "s_spread": max(b["s_vals"]) - min(b["s_vals"]),
+                "recommended_actions": b["recommended_actions"],
+            }
+        )
+
+    results.sort(
+        key=lambda r: (
+            AP_ORDER[r["action_priority"]],
+            -r["S"],
+            -r["rpn"],
+            -r["O"],
+            -r["D"],
+            r["id"],
+        )
+    )
+    return results

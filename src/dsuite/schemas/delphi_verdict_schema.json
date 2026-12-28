@@ -1,0 +1,138 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "DelphiConsensusVerdict",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "variant",
+    "consensus_summary",
+    "decisions",
+    "minority_opinions",
+    "open_risks",
+    "evidence_checked",
+    "limitations",
+    "wysiati",
+    "bias_circuit_breaker"
+  ],
+  "properties": {
+    "variant": {
+      "type": "string",
+      "enum": ["classical", "policy", "modified", "dialectic"],
+      "description": "Delphi protocol variant executed."
+    },
+    "consensus_summary": {
+      "type": "string",
+      "minLength": 1,
+      "description": "High-level executive synthesis of blinded panelist judgments."
+    },
+    "decisions": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "topic",
+          "verdict",
+          "consensus_level",
+          "confidence_level",
+          "rationale",
+          "supporting_experts",
+          "dissenting_experts"
+        ],
+        "properties": {
+          "id": { "type": "string" },
+          "topic": { "type": "string" },
+          "verdict": { "type": "string" },
+          "consensus_level": {
+            "type": "string",
+            "enum": ["unanimous", "strong_majority", "split", "unresolved"]
+          },
+          "confidence_level": {
+            "type": "string",
+            "enum": ["grounded_in_evidence", "needs_verification", "assumption"]
+          },
+          "rationale": { "type": "string" },
+          "supporting_experts": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Blind labels only (e.g. Expert A, Expert C)."
+          },
+          "dissenting_experts": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Blind labels only."
+          }
+        }
+      }
+    },
+    "minority_opinions": {
+      "type": "array",
+      "description": "Non-majority warnings or dissenting perspectives explicitly preserved (never averaged away).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["expert_label", "point", "why_preserved", "trigger_to_revisit", "confidence_level"],
+        "properties": {
+          "expert_label": { "type": "string" },
+          "point": { "type": "string" },
+          "why_preserved": { "type": "string" },
+          "trigger_to_revisit": { "type": "string" },
+          "confidence_level": {
+            "type": "string",
+            "enum": ["grounded_in_evidence", "needs_verification", "assumption"]
+          }
+        }
+      }
+    },
+    "open_risks": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "immutable_anchors_candidate": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Candidate immutable non-negotiables for downstream delphi-to-dialectic handoff."
+    },
+    "recommended_next_method": {
+      "type": "string",
+      "description": "Optional follow-up methodology ID from catalog.json."
+    },
+    "evidence_checked": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Exact evidence sections and blind expert reports inspected."
+    },
+    "limitations": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Gaps, unverified claims, or evidence parity caveats."
+    },
+    "wysiati": {
+      "type": "string",
+      "minLength": 1,
+      "description": "What You See Is All There Is: perspectives or external realities absent from the panel."
+    },
+    "bias_circuit_breaker": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "self_interest_bias",
+        "affect_heuristic",
+        "groupthink_sunflower",
+        "saliency_availability",
+        "confirmation_anchoring",
+        "overconfidence_planning_fallacy"
+      ],
+      "properties": {
+        "self_interest_bias": { "type": "string" },
+        "affect_heuristic": { "type": "string" },
+        "groupthink_sunflower": { "type": "string" },
+        "saliency_availability": { "type": "string" },
+        "confirmation_anchoring": { "type": "string" },
+        "overconfidence_planning_fallacy": { "type": "string" }
+      }
+    }
+  }
+}

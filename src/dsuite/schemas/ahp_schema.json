@@ -1,0 +1,92 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AHPPairwiseEvaluation",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "evaluator_id",
+    "goal",
+    "criteria",
+    "comparisons",
+    "evidence_checked",
+    "limitations",
+    "wysiati"
+  ],
+  "properties": {
+    "evaluator_id": { "type": "string", "minLength": 1 },
+    "goal": { "type": "string", "minLength": 1 },
+    "direction": {
+      "type": "string",
+      "enum": ["forward", "reversed", "revision"],
+      "description": "Indicates forward pass, swapped-order debiasing pass, or CR>0.10 triad revision."
+    },
+    "criteria": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 10,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "comparisons": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Pairwise Saaty ratios (1/9..9) stating how much more important criterion_a is than criterion_b.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["criterion_a", "criterion_b", "ratio", "rationale", "confidence_level"],
+        "properties": {
+          "criterion_a": { "type": "string", "minLength": 1 },
+          "criterion_b": { "type": "string", "minLength": 1 },
+          "ratio": {
+            "type": "number",
+            "minimum": 0.1111,
+            "maximum": 9.0,
+            "description": "Saaty relative importance ratio A/B (>1 favors A, <1 favors B, 1=equal)."
+          },
+          "rationale": { "type": "string", "minLength": 1 },
+          "confidence_level": {
+            "type": "string",
+            "enum": ["grounded_in_evidence", "needs_verification", "assumption"]
+          }
+        }
+      }
+    },
+    "option_scores": {
+      "type": "array",
+      "description": "Optional per-option criterion performance scores (0..10, higher is better) for sensitivity check.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["option", "criterion", "score", "confidence_level"],
+        "properties": {
+          "option": { "type": "string", "minLength": 1 },
+          "criterion": { "type": "string", "minLength": 1 },
+          "score": { "type": "number", "minimum": 0.0, "maximum": 10.0 },
+          "rationale": { "type": "string" },
+          "confidence_level": {
+            "type": "string",
+            "enum": ["grounded_in_evidence", "needs_verification", "assumption"]
+          }
+        }
+      }
+    },
+    "revision_target_triad": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "If revising after CR>0.10, the 3 criteria in worst_triad being reconciled."
+    },
+    "evidence_checked": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "limitations": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "wysiati": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Important criteria or stakeholder priorities potentially missing from this hierarchy."
+    }
+  }
+}

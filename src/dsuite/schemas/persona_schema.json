@@ -1,0 +1,122 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "PersonaRejectionSimulation",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "persona_voice_reaction",
+    "acceptance_score",
+    "would_adopt_immediately",
+    "rejection_points",
+    "over_engineered_bloat_to_cut",
+    "resonating_elements"
+  ],
+  "properties": {
+    "persona_voice_reaction": {
+      "type": "string",
+      "description": "First-person candid monologue from the beneficiary persona upon reading the draft."
+    },
+    "acceptance_score": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100,
+      "description": "0-100 score representing how willingly the persona would actually use/accept this today."
+    },
+    "would_adopt_immediately": {
+      "type": "boolean",
+      "description": "True only if the persona would adopt/execute this right now without hesitation."
+    },
+    "rejection_points": {
+      "type": "array",
+      "description": "Specific friction points causing the persona to abandon or reject the draft (max 2 CRITICAL).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "severity",
+          "friction_type",
+          "trigger_section",
+          "persona_complaint",
+          "simplification_demand"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Issue ID, e.g., PR-01"
+          },
+          "severity": {
+            "type": "string",
+            "enum": ["CRITICAL", "MAJOR", "MINOR"],
+            "description": "CRITICAL = dealbreaker causing immediate abandonment (max 2)."
+          },
+          "friction_type": {
+            "type": "string",
+            "enum": [
+              "COGNITIVE_OVERLOAD",
+              "UNREALISTIC_EFFORT_REQUIRED",
+              "JARGON_OR_UNCLEAR_ACTION",
+              "MISMATCHED_WITH_PAIN_POINT",
+              "DEFENSIVE_OVER_ENGINEERING",
+              "ANCHOR_VIOLATION"
+            ]
+          },
+          "trigger_section": {
+            "type": "string",
+            "description": "Exact section or requirement that triggered the rejection."
+          },
+          "persona_complaint": {
+            "type": "string",
+            "description": "Why the persona hates or refuses this part given their constraints."
+          },
+          "simplification_demand": {
+            "type": "string",
+            "description": "What the persona wants changed, simplified, or removed."
+          },
+          "confidence_level": {
+            "type": "string",
+            "enum": ["grounded_in_evidence", "needs_verification", "assumption"],
+            "description": "Epistemic grounding tag for this rejection point."
+          },
+          "violates_anchor": {
+            "type": "boolean",
+            "description": "True if this friction directly breaks an Immutable Non-Negotiable."
+          }
+        }
+      }
+    },
+    "over_engineered_bloat_to_cut": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Specific sections or defensive rules that feel like supplier-centric bloat and should be pruned."
+    },
+    "resonating_elements": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Parts of the draft that genuinely excite or help the persona and must be preserved."
+    },
+    "immutable_anchors_intact": {
+      "type": "boolean",
+      "description": "False if the persona's non-negotiables were diluted."
+    },
+    "anchor_violations": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Specific immutable anchors broken from the beneficiary perspective."
+    },
+    "evidence_checked": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Concrete draft sections inspected from the beneficiary viewpoint."
+    },
+    "limitations": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Unknown user-context assumptions that require real-world testing."
+    },
+    "wysiati": {
+      "type": "string",
+      "description": "Missing beneficiary contexts or edge personas not represented in this simulation."
+    }
+  }
+}

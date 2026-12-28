@@ -1,0 +1,137 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "TriageAndConvergenceVerdict",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "iteration",
+    "converged",
+    "convergence_reason",
+    "scores",
+    "conflict_resolutions",
+    "approved_patches",
+    "dropped_critiques",
+    "immutable_anchors_intact"
+  ],
+  "properties": {
+    "iteration": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "converged": {
+      "type": "boolean",
+      "description": "True if all exit criteria are satisfied and loop should terminate."
+    },
+    "convergence_reason": {
+      "type": "string",
+      "description": "Explanation of why the loop converged or why another synthesis iteration is required."
+    },
+    "scores": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "redteam_viability",
+        "persona_acceptance",
+        "critical_redteam_count",
+        "critical_persona_count"
+      ],
+      "properties": {
+        "redteam_viability": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "persona_acceptance": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "critical_redteam_count": { "type": "integer", "minimum": 0 },
+        "critical_persona_count": { "type": "integer", "minimum": 0 },
+        "would_adopt_immediately": { "type": "boolean" },
+        "combined_score": { "type": "number", "minimum": 0, "maximum": 100 }
+      }
+    },
+    "combined_score": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 100,
+      "description": "Composite High-Water Mark score factoring viability, acceptance, critical counts, anchor integrity, and adoption."
+    },
+    "conflict_resolutions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["conflict_summary", "winning_side", "resolution_rule_applied"],
+        "properties": {
+          "conflict_summary": { "type": "string" },
+          "winning_side": {
+            "type": "string",
+            "enum": ["PERSONA_USABILITY", "REDTEAM_CRITICAL_SAFETY", "ANCHOR_CORE_EDGE"]
+          },
+          "resolution_rule_applied": { "type": "string" }
+        }
+      }
+    },
+    "approved_patches": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["source_id", "priority", "target_section", "exact_directive"],
+        "properties": {
+          "source_id": { "type": "string" },
+          "priority": { "type": "string", "enum": ["P0_DEALBREAKER", "P1_HIGH_VALUE"] },
+          "target_section": { "type": "string" },
+          "exact_directive": { "type": "string" }
+        }
+      }
+    },
+    "dropped_critiques": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["source_id", "drop_reason"],
+        "properties": {
+          "source_id": { "type": "string" },
+          "drop_reason": { "type": "string" }
+        }
+      }
+    },
+    "immutable_anchors_intact": {
+      "type": "boolean"
+    },
+    "anchor_violations": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "advisory_warnings": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "oscillation_detected": {
+      "type": "boolean"
+    },
+    "oscillation_details": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["oscillation_detected", "ping_pong_targets", "score_seesaw", "recommendation"],
+      "properties": {
+        "oscillation_detected": { "type": "boolean" },
+        "ping_pong_targets": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["target_section", "rounds", "sides", "reason"],
+            "properties": {
+              "target_section": { "type": "string" },
+              "rounds": { "type": "array", "items": { "type": "integer" } },
+              "sides": {
+                "type": "array",
+                "items": { "type": "array", "items": { "type": "string" } }
+              },
+              "reason": { "type": "string" }
+            }
+          }
+        },
+        "score_seesaw": { "type": "boolean" },
+        "recommendation": { "type": "string" }
+      }
+    }
+  }
+}

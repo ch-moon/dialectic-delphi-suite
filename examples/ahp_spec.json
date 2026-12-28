@@ -1,0 +1,19 @@
+{
+  "goal": "Select the target authentication architecture for multi-region API expansion",
+  "criteria": [
+    "Revocation Speed & Security",
+    "Multi-Region Latency",
+    "Operational Simplicity",
+    "Migration & Rollback Safety"
+  ],
+  "options": [
+    "Short-Lived JWT + Rotating Refresh + Deny-List",
+    "Read-Replicated Multi-Region Redis Sessions",
+    "Opaque Tokens with Regional Edge Cache (30s TTL)"
+  ],
+  "evidence_sources": [
+    "examples/sample_plan.md"
+  ],
+  "max_revisions": 2,
+  "profile": "standard"
+}

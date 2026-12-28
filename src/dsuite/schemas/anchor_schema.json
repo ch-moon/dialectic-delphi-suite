@@ -1,0 +1,127 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AnchorAndPersonaLock",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "goal_summary",
+    "beneficiary_persona",
+    "immutable_non_negotiables",
+    "convergence_criteria"
+  ],
+  "properties": {
+    "goal_summary": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Clear, actionable definition of the ultimate goal to achieve."
+    },
+    "beneficiary_persona": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "role_and_context",
+        "core_pain_points",
+        "constraints_and_scarcity",
+        "instant_rejection_triggers"
+      ],
+      "properties": {
+        "role_and_context": {
+          "type": "string",
+          "description": "Specific identity, environment, and situational context of the final beneficiary."
+        },
+        "core_pain_points": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "The acute problems this beneficiary needs solved right now."
+        },
+        "constraints_and_scarcity": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Hard limits on time, budget, cognitive load, or technical skill."
+        },
+        "instant_rejection_triggers": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "What makes this beneficiary immediately close, ignore, or abandon a solution."
+        }
+      }
+    },
+    "immutable_non_negotiables": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Core edges and unique value propositions that MUST NOT be watered down during synthesis."
+    },
+    "anchor_invariants": {
+      "type": "array",
+      "description": "Optional deterministic term invariants verified by the Triage Gate against draft text.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string" },
+          "must_contain": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "must_not_contain": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      }
+    },
+    "convergence_criteria": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "min_viability_score",
+        "min_persona_acceptance_score",
+        "max_critical_issues",
+        "must_have_deliverables"
+      ],
+      "properties": {
+        "min_viability_score": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Minimum Red Team technical/logical viability score (0-100) to pass."
+        },
+        "min_persona_acceptance_score": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Minimum Persona acceptance score (0-100) to pass."
+        },
+        "max_critical_issues": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Maximum allowed CRITICAL issues to converge (typically 0)."
+        },
+        "must_have_deliverables": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Specific sections or elements that must exist in the final output."
+        },
+        "require_immediate_adoption": {
+          "type": "boolean",
+          "description": "Optional v2 gate: require Persona would_adopt_immediately=true to converge (default true)."
+        }
+      }
+    },
+    "evidence_checked": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Concrete files, data sources, or prior verdicts actually inspected when framing this anchor."
+    },
+    "limitations": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "What was NOT checked or remains unverified."
+    },
+    "wysiati": {
+      "type": "string",
+      "description": "What You See Is All There Is: perspectives or missing information absent from this framing."
+    }
+  }
+}
