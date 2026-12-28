@@ -1520,8 +1520,9 @@ class TestProviderCommandBuildersAndZDR(unittest.TestCase):
 
         # 2. Escaping Windows junction / reparse directory MUST fail closed before traversal!
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "granted"
-            outside = Path(tmp) / "outside_secrets"
+            base = Path(tmp).resolve()
+            root = base / "granted"
+            outside = base / "outside_secrets"
             root.mkdir()
             outside.mkdir()
             (outside / "secret.txt").write_text("clean text outside root\n", encoding="utf-8")
@@ -1530,7 +1531,8 @@ class TestProviderCommandBuildersAndZDR(unittest.TestCase):
             orig_realpath = os.path.realpath
 
             def _mock_realpath(p, *a, **kw):
-                if Path(p) == junc or junc in Path(p).parents:
+                real_p = Path(orig_realpath(str(p)))
+                if real_p == junc or junc in real_p.parents:
                     return str(outside)
                 return orig_realpath(p, *a, **kw)
 
