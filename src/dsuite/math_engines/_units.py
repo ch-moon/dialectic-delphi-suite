@@ -42,38 +42,38 @@ SIGNED_NUM_RE = re.compile(rf"(?<![A-Za-z0-9_.])[+\-]?{NUM_CORE_PATTERN}{_NUM_EN
 # Also capture multi-dot version tuples (e.g. "1.2.3" != "1.2.4") in document order
 _VERSION_TUPLE_RE = re.compile(r"(?<![A-Za-z0-9_.])\d+(?:\.\d+){2,}(?![0-9]|\.\d)")
 
-# Comprehensive SI / IEC prefix + base / derived / compound unit grammar
+# Comprehensive SI / IEC prefix + base / derived / compound / ratio unit grammar
 _SI_PREFIX_PAT = r"(?:da|Ki|Mi|Gi|Ti|Pi|Ei|[QRYZEPTGMkhdcmμnpfazryq])"
 _UNIT_BASE_PAT = (
-    r"(?:Wh|VA|var|Ah|Hz|Pa|Wb|Bq|Gy|Sv|kat|mol|cd|lm|lx|rad|sr|bar|bps|Bps|bit|byte|"
-    r"eV|cal|dBm|dBW|dB|ppm|ppb|rpm|min|hr|Ω|W|V|A|F|H|S|T|N|J|C|K|L|l|g|m|s|B|b|h)"
+    r"(?:percent|pct|Wh|VA|var|Ah|Hz|Pa|Wb|Bq|Gy|Sv|kat|mol|cd|lm|lx|rad|sr|bar|bps|Bps|bit|byte|"
+    r"eV|cal|dBm|dBW|dB|ppm|ppb|ppt|bp|rpm|min|hr|Ω|W|V|A|F|H|S|T|N|J|C|K|L|l|g|m|s|B|b|h)"
 )
 _UNIT_DENOM_PAT = rf"(?:/(?:{_SI_PREFIX_PAT}?{_UNIT_BASE_PAT}|min|hr|day|yr|h|s|m|L|g|mol))"
 
-# Full SI/IEC unit grammar (used when immediately following a numeric quantity)
+# Full SI/IEC/ratio/currency unit grammar (used when immediately following a numeric quantity)
 _SI_UNIT_FULL_RE = re.compile(
-    rf"^(?:°[CF]|{_SI_PREFIX_PAT}?{_UNIT_BASE_PAT}{_UNIT_DENOM_PAT}?)$"
+    rf"^(?:(?:°[CF]|%(?:pt|p)?|‰|‱|[$€£¥₩]|{_SI_PREFIX_PAT}?{_UNIT_BASE_PAT}){_UNIT_DENOM_PAT}?)$"
 )
 
-# Standalone multi-char unambiguous SI/IEC symbols (used when NOT preceded by a number;
+# Standalone multi-char unambiguous SI/IEC/ratio symbols (used when NOT preceded by a number;
 # excludes ambiguous lowercase English words like "as", "am", "at", "in", "is", "pm", "da", "cd").
 _STANDALONE_UNIT_BASE_UPPER = (
     r"(?:Wh|VA|Ah|Hz|Pa|Wb|Bq|Gy|Sv|Ω|W|V|A|F|H|S|T|N|J|C|K|L|B)"
 )
 _STANDALONE_SI_UNIT_RE = re.compile(
     rf"(?<![A-Za-zΩμ])("
-    rf"°[CF]"
+    rf"(?:°[CF]|%(?:pt|p)?|‰|‱){_UNIT_DENOM_PAT}?"
     rf"|dBm|dBW"
     rf"|{_SI_PREFIX_PAT}{_STANDALONE_UNIT_BASE_UPPER}{_UNIT_DENOM_PAT}?"
     rf"|(?:Ki|Mi|Gi|Ti|Pi|Ei|[YZEPTGMkmnμpf])(?:bps|Bps|bit|byte|bar|cal|mol|rad|eV|b|s|m|g|l){_UNIT_DENOM_PAT}?"
     rf")(?![A-Za-zΩμ])"
 )
 
-# Quantity + attached/spaced unit symbol (stops BEFORE Korean Hangul postpositions or punctuation!)
-# `_NUM_END_GUARD` prevents `1e3.` from backtracking `1` + unit `e`.
+# Quantity + attached/spaced unit symbol (incl. %, %p, %/yr, ‰, ‱, trailing currency;
+# stops BEFORE Korean postpositions or punctuation!). `_NUM_END_GUARD` prevents `1e3.` backtracking.
 _QTY_UNIT_RE = re.compile(
     rf"(?<![A-Za-z0-9_.])([+\-]?{NUM_CORE_PATTERN}){_NUM_END_GUARD}[ \t]*"
-    r"(°[CF]|[A-Za-zΩμ][A-Za-zΩμ]*(?:/[A-Za-zΩμ]+)?)"
+    r"((?:°[CF]|%(?:pt|p)?|‰|‱|[$€£¥₩]|[A-Za-zΩμ][A-Za-zΩμ]*)(?:/[A-Za-zΩμ]+)?)"
     r"(?![A-Za-zΩμ])"
 )
 
@@ -86,10 +86,15 @@ _NON_UNIT_WORDS_AFTER_NUM = frozenset({
     "was", "way", "ways", "we", "week", "weeks", "with", "year", "years",
 })
 
+# Prefix currency with optional leading sign before OR after currency symbol (`-$100`, `$-100`, `$100`, `-€50`)
+_PREFIX_CURRENCY_NUM_RE = re.compile(
+    rf"(?<![A-Za-z0-9_.])([+\-]?)[ \t]*([$€£¥₩])[ \t]*([+\-]?{NUM_CORE_PATTERN}){_NUM_END_GUARD}"
+)
+
 _STANDALONE_BANG_RE = re.compile(r"!(?!=)")
 _NON_DECIMAL_DOT_RE = re.compile(r"\.(?!\d)")
-_STRIP_PUNCT_RE = re.compile(r"[^\w\s.<>=!+\-%°Ωμ/\x00]+", flags=re.UNICODE)
-_OP_TOKEN_RE = re.compile(r"(<=|>=|!=|==|[<>=+\-%])")
+_STRIP_PUNCT_RE = re.compile(r"[^\w\s.<>=!+\-%‰‱°Ωμ$€£¥₩/\x00]+", flags=re.UNICODE)
+_OP_TOKEN_RE = re.compile(r"(<=|>=|!=|==|[<>=+\-%‰‱])")
 _WS_RE = re.compile(r"\s+")
 
 _PLACEHOLDER_RE = re.compile(r"\x00([nu])(\d+)\x00")
@@ -129,8 +134,14 @@ def _format_canonical_number(raw: str) -> str:
     return str(norm).lower()
 
 
+def _combine_currency_sign_and_num(outer_sign: str, inner_num: str) -> str:
+    if outer_sign and not inner_num.startswith(("+", "-")):
+        return outer_sign + inner_num
+    return inner_num
+
+
 def extract_canonical_numbers(text: str) -> List[Union[Decimal, str]]:
-    """Extract all signed decimal / leading-dot / scientific values and dotted version tuples from raw text."""
+    """Extract all signed decimal / leading-dot / scientific values, signed currency values, and version tuples."""
     translated = translate_math_unicode(text)
     found: List[Tuple[int, Union[Decimal, str]]] = []
     occupied: List[Tuple[int, int]] = []
@@ -139,6 +150,14 @@ def extract_canonical_numbers(text: str) -> List[Union[Decimal, str]]:
         span = m.span()
         occupied.append(span)
         found.append((span[0], m.group(0)))
+
+    for m in _PREFIX_CURRENCY_NUM_RE.finditer(translated):
+        span = m.span()
+        if any(span[0] < oe and span[1] > os for os, oe in occupied):
+            continue
+        occupied.append(span)
+        raw_num = _combine_currency_sign_and_num(m.group(1), m.group(3))
+        found.append((span[0], _parse_canonical_number(raw_num)))
 
     for m in SIGNED_NUM_RE.finditer(translated):
         span = m.span()
@@ -153,12 +172,14 @@ def extract_canonical_numbers(text: str) -> List[Union[Decimal, str]]:
 def _is_case_sensitive_unit_after_num(token: str) -> bool:
     if not token:
         return False
+    if token in ("%", "%p", "%pt", "‰", "‱", "$", "€", "£", "¥", "₩"):
+        return True
     low = token.lower()
     if low in _NON_UNIT_WORDS_AFTER_NUM and not any(ch in token for ch in ("Ω", "μ", "°", "/")):
         return False
     if _SI_UNIT_FULL_RE.fullmatch(token):
         return True
-    if any(ch in token for ch in ("Ω", "μ", "°", "/")):
+    if any(ch in token for ch in ("Ω", "μ", "°", "/", "%", "‰", "‱", "$", "€", "£", "¥", "₩")):
         return True
     # Preserve arbitrary short unit symbols after numbers (e.g. mixed-case like mFoo/dBm,
     # all-uppercase 1-4 chars, or SI-prefix + short stem <= 5 chars not in common English words)
@@ -178,10 +199,19 @@ def extract_case_sensitive_units(text: str) -> List[str]:
     found: List[Tuple[int, str]] = []
     occupied: List[Tuple[int, int]] = []
 
+    for m in _PREFIX_CURRENCY_NUM_RE.finditer(translated):
+        span = m.span(2)
+        if any(span[0] < oe and span[1] > os for os, oe in occupied):
+            continue
+        occupied.append(span)
+        found.append((span[0], m.group(2)))
+
     for m in _QTY_UNIT_RE.finditer(translated):
         unit = m.group(2)
         if _is_case_sensitive_unit_after_num(unit):
             span = m.span(2)
+            if any(span[0] < oe and span[1] > os for os, oe in occupied):
+                continue
             occupied.append(span)
             found.append((span[0], unit))
 
@@ -226,7 +256,14 @@ def normalize_math_text(text: str) -> str:
         unit_tokens.append(unit)
         return f" \x00u{idx}\x00 "
 
-    # 1. Stash quantity + case-sensitive unit pairs FIRST (before lowercasing or punctuation strip)
+    # 0. Stash signed prefix currency + quantity FIRST (`-$100` != `$100` != `€100` != `-100`)
+    def _repl_prefix_currency(m: re.Match[str]) -> str:
+        raw_num = _combine_currency_sign_and_num(m.group(1), m.group(3))
+        return _stash_unit(m.group(2)) + _stash_num(raw_num)
+
+    protected = _PREFIX_CURRENCY_NUM_RE.sub(_repl_prefix_currency, translated)
+
+    # 1. Stash quantity + case-sensitive unit pairs NEXT (before lowercasing or punctuation strip)
     def _repl_qty_unit(m: re.Match[str]) -> str:
         raw_num = m.group(1)
         unit = m.group(2)
@@ -234,7 +271,7 @@ def normalize_math_text(text: str) -> str:
             return _stash_num(raw_num) + _stash_unit(unit)
         return _stash_num(raw_num) + " " + unit
 
-    protected = _QTY_UNIT_RE.sub(_repl_qty_unit, translated)
+    protected = _QTY_UNIT_RE.sub(_repl_qty_unit, protected)
 
     # 2. Stash remaining standalone numbers (including leading-dot `.5`, signed `-10`, `1e3`)
     protected = SIGNED_NUM_RE.sub(lambda m: _stash_num(m.group(0)), protected)

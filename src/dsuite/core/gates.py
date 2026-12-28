@@ -15,12 +15,16 @@ Hardened guarantees:
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import getpass
+import io
 import json
+import os
 import re
+import threading
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence
 
 from dsuite import __version__
 from dsuite.core.checkpoint import atomic_write_json, atomic_write_text, hash_canonical_json
@@ -32,6 +36,96 @@ from dsuite.core.schemas import load_builtin_schema, strict_json_loads, validate
 GATE_STATUSES = ("pending", "approved", "rejected")
 DEFAULT_STAGE_GATE_ID = "stage1_to_stage2"
 _GATE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+_RUN_LOCKS_GUARD = threading.Lock()
+_RUN_LOCKS: Dict[str, threading.RLock] = {}
+_THREAD_LOCK_DEPTH = threading.local()
+
+
+def _run_lock_key(run_dir: Path | str) -> str:
+    resolved = str(Path(run_dir).expanduser().resolve())
+    return resolved.lower() if os.name == "nt" else resolved
+
+
+def _get_inproc_lock(key: str) -> threading.RLock:
+    with _RUN_LOCKS_GUARD:
+        lock = _RUN_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _RUN_LOCKS[key] = lock
+        return lock
+
+
+@contextlib.contextmanager
+def run_dir_lock(run_dir: Path | str) -> Iterator[None]:
+    """Serialize gate decisions and Stage 2 completion commits per canonical ``run_dir``.
+
+    Always acquires an in-process per-directory ``threading.RLock`` (serializing threads
+    even under memory virtual filesystems) and additionally acquires a cross-process OS
+    advisory file lock at ``<run_dir>/.run.lock`` on outermost entry per thread when
+    ``run_dir`` exists on disk (never writing outside ``run_dir``).
+    """
+    rdir = Path(run_dir).expanduser().resolve()
+    key = _run_lock_key(rdir)
+    rlock = _get_inproc_lock(key)
+    rlock.acquire()
+    depths: Dict[str, int] = getattr(_THREAD_LOCK_DEPTH, "counts", None)  # type: ignore[assignment]
+    if depths is None:
+        depths = {}
+        _THREAD_LOCK_DEPTH.counts = depths
+    prev_depth = depths.get(key, 0)
+    depths[key] = prev_depth + 1
+    lock_fh = None
+    locked_os = False
+    try:
+        if prev_depth == 0 and rdir.is_dir():
+            try:
+                lock_path = rdir / ".run.lock"
+                lock_fh = open(lock_path, "a+b")
+                fd = lock_fh.fileno()
+                if os.name == "nt":
+                    import msvcrt
+
+                    lock_fh.seek(0, os.SEEK_END)
+                    if lock_fh.tell() == 0:
+                        lock_fh.write(b"\x00")
+                        lock_fh.flush()
+                    lock_fh.seek(0)
+                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                    locked_os = True
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    locked_os = True
+            except (OSError, AttributeError, ImportError, ValueError, io.UnsupportedOperation):
+                # In-process RLock remains held (covers virtual/read-only-hook filesystems cleanly).
+                pass
+        yield
+    finally:
+        if prev_depth == 0:
+            depths.pop(key, None)
+        else:
+            depths[key] = prev_depth
+        if lock_fh is not None:
+            try:
+                if locked_os:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        lock_fh.seek(0)
+                        msvcrt.locking(lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                lock_fh.close()
+            except Exception:
+                pass
+        rlock.release()
 
 
 def _utc_now_iso() -> str:
@@ -263,8 +357,9 @@ def create_gate(
     if "config_sha256" in (schema.get("properties") or {}):
         record["config_sha256"] = config_sha256
     validated = _validate_gate_record(record)
-    atomic_write_json(gate_file_path(rdir, gid), validated)
-    _mirror_gate_to_run_state(rdir, validated)
+    with run_dir_lock(rdir):
+        atomic_write_json(gate_file_path(rdir, gid), validated)
+        _mirror_gate_to_run_state(rdir, validated)
     return validated
 
 
@@ -515,7 +610,6 @@ def decide_gate(
         raise HarnessError(f"Gate decision must be 'approved' or 'rejected', got {decision!r}")
 
     rdir = Path(run_dir).expanduser().resolve()
-    gate = get_gate(rdir, gate_id)
     actor = (decided_by or "").strip()
     if not actor:
         try:
@@ -523,55 +617,57 @@ def decide_gate(
         except Exception:
             actor = "operator"
 
-    now = _utc_now_iso()
-    updated = dict(gate)
-    if overrides is not None:
-        merged_ov = dict(updated.get("overrides") or {})
-        merged_ov.update(dict(overrides))
-        updated["overrides"] = validate_gate_overrides(merged_ov, gate_id=gate_id)
-    elif updated.get("overrides") is not None:
-        updated["overrides"] = validate_gate_overrides(updated.get("overrides"), gate_id=gate_id)
+    with run_dir_lock(rdir):
+        gate = get_gate(rdir, gate_id)
+        now = _utc_now_iso()
+        updated = dict(gate)
+        if overrides is not None:
+            merged_ov = dict(updated.get("overrides") or {})
+            merged_ov.update(dict(overrides))
+            updated["overrides"] = validate_gate_overrides(merged_ov, gate_id=gate_id)
+        elif updated.get("overrides") is not None:
+            updated["overrides"] = validate_gate_overrides(updated.get("overrides"), gate_id=gate_id)
 
-    if note is not None and str(note).strip():
-        clean_note, _ = sanitize_text(str(note), redact=False, source=f"gate {gate_id} note")
-        effective_note = clean_note
-    else:
-        effective_note = ""
+        if note is not None and str(note).strip():
+            clean_note, _ = sanitize_text(str(note), redact=False, source=f"gate {gate_id} note")
+            effective_note = clean_note
+        else:
+            effective_note = ""
 
-    history = list(updated.get("decision_history") or [])
-    history_entry: Dict[str, Any] = {
-        "action": dec,
-        "decision": dec,
-        "decided_at": now,
-        "decided_by": actor,
-        "note": effective_note,
-        "overrides": dict(updated["overrides"]) if updated.get("overrides") is not None else None,
-        "stage1_artifact_sha256": updated.get("stage1_artifact_sha256"),
-        "config_sha256": updated.get("config_sha256"),
-    }
-    history_entry["decision_hash"] = _compute_decision_hash(history_entry)
-    history.append(history_entry)
+        history = list(updated.get("decision_history") or [])
+        history_entry: Dict[str, Any] = {
+            "action": dec,
+            "decision": dec,
+            "decided_at": now,
+            "decided_by": actor,
+            "note": effective_note,
+            "overrides": dict(updated["overrides"]) if updated.get("overrides") is not None else None,
+            "stage1_artifact_sha256": updated.get("stage1_artifact_sha256"),
+            "config_sha256": updated.get("config_sha256"),
+        }
+        history_entry["decision_hash"] = _compute_decision_hash(history_entry)
+        history.append(history_entry)
 
-    updated["status"] = dec
-    updated["decided_at"] = now
-    updated["decided_by"] = actor
-    updated["note"] = effective_note
-    updated["decision_history"] = history
+        updated["status"] = dec
+        updated["decided_at"] = now
+        updated["decided_by"] = actor
+        updated["note"] = effective_note
+        updated["decision_history"] = history
 
-    validated = _validate_gate_record(updated, label=f"DecisionGate({gate_id})")
-    gpath = gate_file_path(rdir, gate_id)
-    prev_gate_text: Optional[str] = gpath.read_text(encoding="utf-8") if gpath.is_file() else None
-    atomic_write_json(gpath, validated)
-    try:
-        _mirror_gate_to_run_state(rdir, validated)
-    except OSError:
-        if prev_gate_text is not None:
-            try:
-                atomic_write_text(gpath, prev_gate_text)
-            except OSError:
-                pass
-        raise
-    write_gate_summary_md(rdir, validated)
+        validated = _validate_gate_record(updated, label=f"DecisionGate({gate_id})")
+        gpath = gate_file_path(rdir, gate_id)
+        prev_gate_text: Optional[str] = gpath.read_text(encoding="utf-8") if gpath.is_file() else None
+        atomic_write_json(gpath, validated)
+        try:
+            _mirror_gate_to_run_state(rdir, validated)
+        except OSError:
+            if prev_gate_text is not None:
+                try:
+                    atomic_write_text(gpath, prev_gate_text)
+                except OSError:
+                    pass
+            raise
+        write_gate_summary_md(rdir, validated)
     return validated
 
 
@@ -733,6 +829,7 @@ def format_gate_list_text(gates: Sequence[Mapping[str, Any]], run_dir: Path | st
 __all__ = [
     "GATE_STATUSES",
     "DEFAULT_STAGE_GATE_ID",
+    "run_dir_lock",
     "gates_dir",
     "gate_file_path",
     "load_run_state_strict",

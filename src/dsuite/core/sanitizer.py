@@ -103,10 +103,91 @@ _BENIGN_CODE_ATTR_ROOTS = frozenset(
     }
 )
 
-_INI_CODE_KEYWORD_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:or|and|not|if|else|for|in|is|return|await|yield|lambda|def|class|new|typeof|const|let|var)(?![A-Za-z0-9_])"
-)
-_INI_CODE_SYNTAX_CHARS = frozenset("()[]{};=<>|&+*\\")
+_BINARY_FALLBACK_OP_RE = re.compile(r"^(.*?)[ \t]+(or|and|\|\||\?\?)[ \t]+(.*?)$")
+_TERNARY_EXPR_RE = re.compile(r"^(.+?)[ \t]+if[ \t]+(.+?)[ \t]+else[ \t]+(.+)$")
+_CODE_STATEMENT_MARKERS: Tuple[str, ...] = ("==", "!=", "<=", ">=", "=>", "->", "&&", "||", ";")
+
+
+def _is_benign_code_operand(expr: str, *, key: str = "") -> bool:
+    """Return True if a single operand inside a lowercase code expression is a benign code reference."""
+    op = expr.strip()
+    if not op:
+        return False
+    if _is_placeholder(op) or op in ('""', "''", "()", "[]", "{}", "0", "1"):
+        return True
+    if _is_benign_bare_code_var(op, key=key):
+        return True
+    if ("(" in op or "[" in op) and _CODE_CALL_OR_SUBSCRIPT_RE.match(op):
+        return True
+    if _DOTTED_ATTR_RE.match(op):
+        segments = op.split(".")
+        if (
+            2 <= len(segments) <= 3
+            and segments[0].lower() in _BENIGN_CODE_ATTR_ROOTS
+            and not any(_segment_looks_like_secret_literal(seg) for seg in segments)
+        ):
+            return True
+    return False
+
+
+def _is_benign_multiword_code_expr(val: str, *, key: str = "", assign_op: str = "") -> bool:
+    """Distinguish multi-word INI/dotenv passwords (incl. `+`, `&`, `and`) from genuine source-code expressions.
+
+    - For ALL-CAPS keys (`PASSWORD = ...`, `API_KEY = ...`), NEVER skip due to `+`, `&`, or English
+      conjunctions (`and`, `or`); only skip placeholders, full call/subscript expressions, or env lookups.
+    - For lowercase spaced `=` lines, only skip genuine code expressions (full calls/subscripts,
+      ternaries `x if cond else y`, comparison/arrow/statement syntax, or `lhs or/and rhs` where BOTH
+      operands are recognized benign code references such as `my_var or fallback`).
+    """
+    cleaned = _strip_inline_code_comment(val, require_space_before_hash=True)
+    if not cleaned:
+        return True
+    if _is_placeholder(cleaned):
+        return True
+    if _is_benign_code_lookup(
+        cleaned, key=key, assign_op=assign_op, full_rest=cleaned, allow_bare_var=False, allow_dotted_attr=False
+    ):
+        return True
+
+    # ALL-CAPS INI / .env keys (multi-word passphrases with symbols or prose words):
+    # never exempt due to `+`, `&`, or prose words; only pure env/call/collection expressions pass above.
+    if key and key.isupper():
+        return False
+
+    has_spaced_eq = ("=" in assign_op) and ((" " in assign_op) or ("\t" in assign_op))
+    if not has_spaced_eq:
+        return False
+
+    # Genuine code statement / comparison / arrow / ternary expressions on lowercase code vars
+    m_tern = _TERNARY_EXPR_RE.match(cleaned)
+    if m_tern:
+        if _is_benign_code_operand(m_tern.group(1), key=key) and _is_benign_code_operand(m_tern.group(3), key=key):
+            return True
+    if ";" in cleaned:
+        lhs_stmt = cleaned.split(";", 1)[0].strip()
+        if _is_benign_code_operand(lhs_stmt, key=key):
+            return True
+    for marker in (" == ", " != ", " <= ", " >= ", " => ", " -> ", " && ", " || "):
+        if marker in cleaned:
+            lhs_op = cleaned.split(marker, 1)[0].strip()
+            if _is_benign_code_operand(lhs_op, key=key):
+                return True
+
+    # Genuine boolean fallback (`token = my_var or fallback`, `secret = cfg.value or None`):
+    # BOTH sides must be recognized benign code operands — NOT prose like `cheese and honey`!
+    m_bin = _BINARY_FALLBACK_OP_RE.match(cleaned)
+    if m_bin:
+        lhs, _, rhs = m_bin.group(1), m_bin.group(2), m_bin.group(3)
+        if _is_benign_code_operand(lhs, key=key) and _is_benign_code_operand(rhs, key=key):
+            return True
+
+    # Unary prefix code keywords (`await fetch_token()`, `not is_set`, `new Secret(...)`)
+    parts = cleaned.split(None, 1)
+    if len(parts) == 2 and parts[0] in ("await", "not", "new", "lambda", "yield", "return"):
+        if _is_benign_code_operand(parts[1], key=key):
+            return True
+
+    return False
 
 _CODE_EXPR_SEGMENT = r"[A-Za-z_$][A-Za-z0-9_$]*(?:\([^()\r\n]*\)|\[[^\[\]\r\n]*\])?"
 _CODE_CALL_OR_SUBSCRIPT_RE = re.compile(
@@ -584,10 +665,12 @@ _ENV_ASSIGNMENT_UNQUOTED_RE = re.compile(
     r"([ \t]*=[ \t]*)([^\s'\"#,;}\]\r\n][^\s'\",;}\]\r\n]{7,})"
 )
 
-# Line-level unquoted INI / `.env` multi-word secret values (e.g. `PASSWORD = sample pass phrase`)
+# Line-level unquoted INI / `.env` values (multi-word passphrases incl. `+`/`&`/`and`/`#tag`,
+# leading `#`/bracket/partial-quote values, and single-token secrets containing `,` or `;`).
+# Trailing `#` stops ONLY before whitespace or EOL (`# comment`), preserving embedded `#tag` suffixes.
 _ENV_ASSIGNMENT_INI_LINE_RE = re.compile(
     rf"(?im)^[ \t]*({_SECRET_KEY_FRAGMENT})"
-    r"([ \t]*=[ \t]*)([^'\"#\{\[\(\r\n][^\r\n]*?)(?=(?:[ \t]+#|[ \t]*(?:$|\r?\n)))"
+    r"([ \t]*=[ \t]*)([^\s\r\n][^\r\n]*?)(?=(?:[ \t]+#(?:[ \t]|$)|[ \t]*(?:$|\r?\n)))"
 )
 
 # JSON / YAML quoted key-value pairs (supports spaces and embedded opposite quotes)
@@ -688,8 +771,10 @@ def scan_secrets(text: str) -> List[SecretFinding]:
                 )
             )
 
-    # 4a. Unquoted INI / `.env` line-level multi-word values (e.g. `PASSWORD = sample pass phrase`)
-    #     Skips lines containing code operators/keywords so Python expressions never false-positive.
+    # 4a. Unquoted INI / `.env` line-level values (catches multi-word passphrases containing
+    #     symbols like `+`/`&`/`#tag` or English conjunctions like `and`/`or`, leading `#`/bracket/
+    #     partial-quote INI values, and single-token INI secrets containing `,` or `;`, while
+    #     skipping genuine source-code expressions and balanced code literals)
     for match in _ENV_ASSIGNMENT_INI_LINE_RE.finditer(text):
         val_span = match.span(3)
         if _overlaps(val_span, occupied):
@@ -697,13 +782,50 @@ def scan_secrets(text: str) -> List[SecretFinding]:
         key = match.group(1)
         assign_op = match.group(2)
         val = match.group(3).strip()
-        if len(val) < 8 or (" " not in val and "\t" not in val):
+        if len(val) < 8:
             continue
-        if any(ch in _INI_CODE_SYNTAX_CHARS for ch in val) or _INI_CODE_KEYWORD_RE.search(val):
+        # Skip pure comment `# comment` (note `#secret42` with no space after `#` is an INI value!)
+        if val.startswith("#") and (len(val) == 1 or val[1].isspace()):
             continue
-        if _is_placeholder(val) or _is_benign_code_lookup(
-            val, key=key, assign_op=assign_op, full_rest=val, allow_bare_var=False, allow_dotted_attr=False
+        # Skip balanced quoted string literals (Step 3 handles >= 8 quoted strings; < 8 are benign)
+        if len(val) >= 2 and val[0] in ("'", '"') and val[-1] == val[0]:
+            q = val[0]
+            inner = val[1:-1].replace("\\" + q, "")
+            if q not in inner:
+                continue
+        # Skip balanced code containers (`(...)`, `[...]`, `{...}`) on non-ALLCAPS code lines
+        # or env-lookup expressions; never skip unbalanced INI values like `(abc) secret phrase`.
+        if len(val) >= 2 and (
+            (val[0] == "(" and val[-1] == ")")
+            or (val[0] == "[" and val[-1] == "]")
+            or (val[0] == "{" and val[-1] == "}")
         ):
+            if not (key and key.isupper()):
+                continue
+            if _is_benign_code_lookup(
+                val[1:-1].strip(), key=key, assign_op=assign_op, full_rest=val[1:-1].strip(),
+                allow_bare_var=False, allow_dotted_attr=False,
+            ):
+                continue
+        # Skip lowercase code string concatenation like `token = "Bearer " + tok`
+        if val[0] in ("'", '"') and not (key and key.isupper()):
+            if " + " in val or " % " in val or ".format(" in val:
+                continue
+        is_multiword = (" " in val) or ("\t" in val)
+        if not is_multiword:
+            # Let 4b handle clean single-token values; 4a handles single-token INI secrets with
+            # `,` or `;` or leading `#`/bracket/quote (which 4b excludes) when not a benign lookup.
+            if (
+                "," not in val
+                and ";" not in val
+                and val[0] not in ("#", "(", "[", "{", "'", '"')
+            ):
+                continue
+            if _is_placeholder(val) or _is_benign_code_lookup(
+                val, key=key, assign_op=assign_op, full_rest=val, allow_dotted_attr=True
+            ):
+                continue
+        elif _is_benign_multiword_code_expr(val, key=key, assign_op=assign_op):
             continue
         occupied.append(val_span)
         findings.append(

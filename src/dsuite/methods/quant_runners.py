@@ -1870,22 +1870,58 @@ _AAR_PII_KEY_SUBSTRINGS: Tuple[str, ...] = (
     "home_dir",
 )
 
-# Matches Windows & POSIX absolute user-home paths INCLUDING spaces in usernames or subdirectories
-# (including paths ending directly at a multi-word home directory with no trailing filename),
-# without consuming trailing prose conjunctions/verbs or a second path root.
+# Matches Windows & POSIX absolute user-home paths INCLUDING spaces, internal apostrophes
+# (e.g. O'Connor, James'), internal commas (e.g. "Smith, Jane"), internal periods in directory
+# segments (e.g. "Dr. Smith", "Smith, Jr."), semicolons, and balanced parentheses/brackets,
+# without consuming trailing sentence punctuation, prose stopwords, or a second path root.
 _PATH_STOPWORDS = (
     r"and|or|to|from|in|on|at|with|for|the|is|are|was|were|has|have|had|by|as|of|but|not|"
-    r"that|this|failed|passed|completed|ran|exited|returned|when|where|while"
+    r"that|this|then|when|where|while|which|who|failed|passed|completed|ran|exited|returned"
 )
-_SEG_WIN = rf"[^\s\\/\r\n\"'`,;)\]}}>:]+(?:[ ](?!(?:{_PATH_STOPWORDS})\b)[^\s\\/\r\n\"'`,;)\]}}>:]+){{0,6}}"
-_SEG_POSIX = rf"[^\s/\\\r\n\"'`,;)\]}}>:]+(?:[ ](?!(?:{_PATH_STOPWORDS})\b)[^\s/\\\r\n\"'`,;)\]}}>:]+){{0,6}}"
-_LEAF_WIN = rf"(?:{_SEG_WIN}\.[A-Za-z0-9]{{1,10}}|{_SEG_WIN})"
-_LEAF_POSIX = rf"(?:{_SEG_POSIX}\.[A-Za-z0-9]{{1,10}}|{_SEG_POSIX})"
+_NEXT_HOME_ROOT = r"(?:[A-Za-z]:[\\/]Users[\\/]|/(?:Users|home)/)"
+_BALANCED_PAREN = r"\((?:[^()\r\n\\/\"']|'(?=[A-Za-z0-9]))+\)"
+_BALANCED_BRACK = r"\[(?:[^\[\]\r\n\\/\"']|'(?=[A-Za-z0-9]))+\]"
+_DIR_WORD_WIN = (
+    rf"(?:{_BALANCED_PAREN}|{_BALANCED_BRACK}"
+    rf"|\.(?=[A-Za-z0-9\\/])"
+    rf"|\.(?=[ ]+(?!(?:{_PATH_STOPWORDS})\b)(?!{_NEXT_HOME_ROOT})[^\s\\/\r\n\"'`,;)\]}}>:.])"
+    rf"|'(?=[A-Za-z0-9\\/])"
+    rf"|;(?=[A-Za-z0-9_])"
+    rf"|[^\s\\/\r\n\"'`,;)\]}}>:.])+"
+)
+_DIR_WORD_POSIX = (
+    rf"(?:{_BALANCED_PAREN}|{_BALANCED_BRACK}"
+    rf"|\.(?=[A-Za-z0-9/])"
+    rf"|\.(?=[ ]+(?!(?:{_PATH_STOPWORDS})\b)(?!{_NEXT_HOME_ROOT})[^\s/\\\r\n\"'`,;)\]}}>:.])"
+    rf"|'(?=[A-Za-z0-9/])"
+    rf"|;(?=[A-Za-z0-9_])"
+    rf"|[^\s/\\\r\n\"'`,;)\]}}>:.])+"
+)
+_LEAF_WORD_WIN = (
+    rf"(?:{_BALANCED_PAREN}|{_BALANCED_BRACK}"
+    rf"|\.(?=[A-Za-z0-9])"
+    rf"|'(?=[A-Za-z0-9])"
+    rf"|;(?=[A-Za-z0-9_])"
+    rf"|[^\s\\/\r\n\"'`,;)\]}}>:.])+"
+)
+_LEAF_WORD_POSIX = (
+    rf"(?:{_BALANCED_PAREN}|{_BALANCED_BRACK}"
+    rf"|\.(?=[A-Za-z0-9])"
+    rf"|'(?=[A-Za-z0-9])"
+    rf"|;(?=[A-Za-z0-9_])"
+    rf"|[^\s/\\\r\n\"'`,;)\]}}>:.])+"
+)
+_DIR_JOIN = rf"(?:,[ ]*(?!{_NEXT_HOME_ROOT})|[ ]+(?!(?:{_PATH_STOPWORDS})\b)(?!{_NEXT_HOME_ROOT}))"
+_LEAF_JOIN = rf"(?:,[ ]+(?!(?:{_PATH_STOPWORDS})\b)(?!{_NEXT_HOME_ROOT})(?=[^\s\\/\r\n\"'`,;)\]}}>:.])|[ ]+(?!(?:{_PATH_STOPWORDS})\b)(?!{_NEXT_HOME_ROOT}))"
+_DIR_SEG_WIN = rf"{_DIR_WORD_WIN}(?:{_DIR_JOIN}{_DIR_WORD_WIN}){{0,10}}"
+_DIR_SEG_POSIX = rf"{_DIR_WORD_POSIX}(?:{_DIR_JOIN}{_DIR_WORD_POSIX}){{0,10}}"
+_LEAF_WIN = rf"{_LEAF_WORD_WIN}(?:{_LEAF_JOIN}{_LEAF_WORD_WIN}){{0,10}}"
+_LEAF_POSIX = rf"{_LEAF_WORD_POSIX}(?:{_LEAF_JOIN}{_LEAF_WORD_POSIX}){{0,10}}"
 
 _HOME_PATH_RE = re.compile(
-    rf"(?:[A-Za-z]:[\\/]Users[\\/](?:{_SEG_WIN}[\\/])*{_LEAF_WIN}"
-    rf"|/Users/(?:{_SEG_POSIX}/)*{_LEAF_POSIX}"
-    rf"|/home/(?:{_SEG_POSIX}/)*{_LEAF_POSIX})",
+    rf"(?:[A-Za-z]:[\\/]Users[\\/](?:{_DIR_SEG_WIN}[\\/])*{_LEAF_WIN}"
+    rf"|/Users/(?:{_DIR_SEG_POSIX}/)*{_LEAF_POSIX}"
+    rf"|/home/(?:{_DIR_SEG_POSIX}/)*{_LEAF_POSIX})",
     re.IGNORECASE,
 )
 

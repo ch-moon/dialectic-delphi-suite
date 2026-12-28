@@ -546,6 +546,19 @@ class TestFMEAEngine(unittest.TestCase):
         self.assertTrue(fmea_names_compatible("출력 > .5 MW.", "출력 > 0.5 MW"))
         self.assertTrue(fmea_names_compatible("출력 > 1e3 W", "출력 > 1000 W"))
         self.assertFalse(fmea_names_compatible("출력 > 0.5 MW", "출력 초과"))
+        self.assertFalse(fmea_names_compatible("Failure probability > 0.5%.", "Failure probability > 0.5."))
+        self.assertFalse(fmea_names_compatible("Failure probability > 0.5%", "Failure probability > 0.5‰"))
+        self.assertFalse(fmea_names_compatible("Failure probability > 0.5‰", "Failure probability > 0.5‱"))
+        self.assertTrue(fmea_names_compatible("Failure probability > 0.5%", "Failure probability > 0.5％"))
+        self.assertFalse(fmea_names_compatible("Failure probability > 0.5%p.", "Failure probability > 0.5%."))
+        self.assertFalse(fmea_names_compatible("Failure probability > 0.5%p.", "Failure probability > 0.5."))
+        self.assertFalse(fmea_names_compatible("Failure rate > 0.5%/yr", "Failure rate > 0.5%/day"))
+        self.assertFalse(fmea_names_compatible("Failure rate > 0.5%/yr", "Failure rate > 0.5%"))
+        self.assertFalse(fmea_names_compatible("Rate (%) > 0.5", "Rate > 0.5"))
+        self.assertFalse(fmea_names_compatible("Cost > -$100", "Cost > $100"))
+        self.assertFalse(fmea_names_compatible("Cost > $100", "Cost > €100"))
+        self.assertFalse(fmea_names_compatible("Cost > $100", "Cost > 100"))
+        self.assertFalse(fmea_names_compatible("Cost > 100€", "Cost > 100"))
         self.assertFalse(fmea_names_compatible("저항을 1 MΩ로 제한", "저항을 1 mΩ로 제한"))
         self.assertFalse(fmea_names_compatible("에너지를 1 MWh로 제한", "에너지를 1 mWh로 제한"))
         self.assertTrue(fmea_names_compatible("Refresh token race under peak load", "Refresh token race"))
@@ -557,6 +570,8 @@ class TestFMEAEngine(unittest.TestCase):
             ("Risk score > 10.", "Risk score > 100."),
             ("Risk score > .5.", "Risk score > 5."),
             ("오류율 > 1e3.", "오류율 > 1e6."),
+            ("Failure probability > 0.5%.", "Failure probability > 0.5."),
+            ("Failure probability > 0.5%", "Failure probability > 0.5‰"),
         ):
             with self.assertRaises(ValueError):
                 fmea_aggregate_ratings(

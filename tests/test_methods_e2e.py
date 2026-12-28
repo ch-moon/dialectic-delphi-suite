@@ -2088,6 +2088,9 @@ class TestPreReleaseHardeningE2E(unittest.TestCase):
                 "list_row_S",
                 "bool_row_S",
                 "mismatched_gate_decision_hash",
+                "tampered_prov_note",
+                "tampered_prov_gate_id",
+                "missing_prov",
             ):
                 tampered = json.loads(json.dumps(orig_sum))
                 if sum_case == "bad_ap_counts":
@@ -2119,6 +2122,12 @@ class TestPreReleaseHardeningE2E(unittest.TestCase):
                     tampered["stage2_fmea"]["rows"][0]["S"] = True
                 elif sum_case == "mismatched_gate_decision_hash":
                     tampered["gate_decision_hash"] = "f" * 64
+                elif sum_case == "tampered_prov_note":
+                    tampered["gate_execution_provenance"]["note"] = "FORGED NOTE"
+                elif sum_case == "tampered_prov_gate_id":
+                    tampered["gate_execution_provenance"]["gate_id"] = "other_gate"
+                elif sum_case == "missing_prov":
+                    tampered.pop("gate_execution_provenance", None)
                 sum_file.write_text(json.dumps(tampered), encoding="utf-8")
                 with self.assertRaises(HarnessError, msg=f"Failed to reject summary tamper: {sum_case}"):
                     premortem_to_fmea(out_dir=gdir, resume=True, providers_override=provs)
@@ -2188,6 +2197,94 @@ class TestPreReleaseHardeningE2E(unittest.TestCase):
             self.assertTrue(resumed_b.get("resumed_idempotent"))
             self.assertEqual(resumed_b["stage2_fmea"]["providers"], ["codex"])
 
+            # 1c. Concurrent approve_gate / reject_gate thread firing DURING write_report_html() MUST be
+            #     serialized by run_dir_lock and NEVER produce a completed run with a rejected/mismatched gate!
+            import threading
+            from unittest import mock as _mock_r7
+            from dsuite.core.gates import reject_gate as _reject_gate_r7
+            from dsuite.methods import pipelines as _pipe_mod_r7
+
+            for html_race_mode in ("reapprove", "reject"):
+                hdir = root / f"html_race_{html_race_mode}"
+                premortem_to_fmea(
+                    plan_text=f"HTML race {html_race_mode}",
+                    out_dir=hdir,
+                    providers=["claude", "codex"],
+                    gate=True,
+                    providers_override=race_provs,
+                )
+                _approve_gate_r6(
+                    hdir,
+                    "stage1_to_stage2",
+                    decided_by="op-a",
+                    note="Approval A",
+                    overrides={"providers": ["claude", "codex", "cursor"]},
+                )
+                orig_write_html = _pipe_mod_r7.write_report_html
+
+                def _concurrent_write_html(*a, **kw):
+                    def _bg():
+                        if html_race_mode == "reapprove":
+                            _approve_gate_r6(
+                                hdir,
+                                "stage1_to_stage2",
+                                decided_by="op-b",
+                                note="Approval B",
+                                overrides={"providers": ["codex"]},
+                            )
+                        else:
+                            _reject_gate_r7(hdir, "stage1_to_stage2", decided_by="op-b", note="Stop")
+
+                    th = threading.Thread(target=_bg)
+                    th.start()
+                    th.join()
+                    return orig_write_html(*a, **kw)
+
+                with _mock_r7.patch.object(_pipe_mod_r7, "write_report_html", side_effect=_concurrent_write_html):
+                    with self.assertRaises(HarnessError):
+                        premortem_to_fmea(out_dir=hdir, resume=True, providers_override=race_provs)
+
+                self.assertFalse((hdir / "pipeline_summary.json").exists())
+                rs_h = json.loads((hdir / "run_state.json").read_text(encoding="utf-8"))
+                if html_race_mode == "reapprove":
+                    self.assertEqual(rs_h["status"], "gate_approved")
+                    self.assertTrue(rs_h["gate_approved"])
+                    done_h = premortem_to_fmea(out_dir=hdir, resume=True, providers_override=race_provs)
+                    self.assertEqual(done_h["status"], "completed")
+                    self.assertEqual(done_h["stage2_fmea"]["providers"], ["codex"])
+                else:
+                    self.assertEqual(rs_h["status"], "gate_rejected")
+                    self.assertEqual(rs_h["latest_gate_status"], "rejected")
+                    self.assertFalse(rs_h["gate_approved"])
+                    rej_h = premortem_to_fmea(out_dir=hdir, resume=True, providers_override=race_provs)
+                    self.assertEqual(rej_h["status"], "gate_rejected")
+                    self.assertIsNone(rej_h["stage2_fmea"])
+
+            # 1d. OSError during final run_state.json completion write MUST roll back pipeline_summary.json!
+            err_dir = root / "commit_oserror_rollback"
+            premortem_to_fmea(
+                plan_text="Commit rollback test",
+                out_dir=err_dir,
+                providers=["claude"],
+                gate=True,
+                providers_override=race_provs,
+            )
+            _approve_gate_r6(err_dir, "stage1_to_stage2", decided_by="op-a", note="Approval A")
+            orig_upd_state = _pipe_mod_r7.update_run_state_status
+
+            def _fail_completed_state(rdir, status, *a, **kw):
+                if status == "completed":
+                    raise OSError("simulated disk full on completion state write")
+                return orig_upd_state(rdir, status, *a, **kw)
+
+            with _mock_r7.patch.object(_pipe_mod_r7, "update_run_state_status", side_effect=_fail_completed_state):
+                with self.assertRaises(OSError):
+                    premortem_to_fmea(out_dir=err_dir, resume=True, providers_override=race_provs)
+            self.assertFalse((err_dir / "pipeline_summary.json").exists())
+            self.assertFalse((err_dir / "report.html").exists())
+            rs_err = json.loads((err_dir / "run_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(rs_err["status"], "gate_approved")
+
             # 2. Multi-dimension RCF accumulation: cost extracted across ALL 4 records even when record D also has duration!
             md_ledger = root / "multidim_aar.jsonl"
             append_aar_record({"topic": "A", "planned_cost": 100.0, "actual_cost": 100.0}, ledger_path=md_ledger)
@@ -2219,13 +2316,28 @@ class TestPreReleaseHardeningE2E(unittest.TestCase):
             fake_win_space_path = "C:\\" + "Users\\" + "Robin Smith\\private\\work.txt"
             fake_win_space_path2 = "C:\\" + "Users\\" + "Jane Doe\\private\\plan.txt"
             fake_win_mixed_slash = "C:\\" + "Users\\" + "Robin Smith/private/mixed.txt."
+            fake_win_apos = "C:\\" + "Users\\" + "O'Connor\\Documents\\robin.smith\\work.txt."
+            fake_win_comma = "C:\\" + "Users\\" + "Smith, Jane\\Documents\\jane.doe\\work.txt."
+            fake_posix_apos = "/" + "Users" + "/O'Connor/Documents/robin.smith/work.txt."
+            fake_win_paren = "C:\\" + "Users\\" + "Jane (Admin)\\Documents\\secret.txt."
+            fake_win_title = "C:\\" + "Users\\" + "Dr. Smith\\Documents\\robin.smith\\work.txt."
+            fake_win_jr = "C:\\" + "Users\\" + "Smith, Jr.\\Documents\\work.txt."
+            fake_win_trail_apos = "C:\\" + "Users\\" + "James'\\Documents\\work.txt."
+            fake_win_nested_apos = "C:\\" + "Users\\" + "Robin (O'Connor)\\Documents\\file (1).txt."
             (nested_prior / "run_state.json").write_text(
                 json.dumps({
                     "status": "completed",
-                    "summary": f"Reviewed by robin.smith@example.invalid. See {fake_posix_end_home}.",
+                    "summary": f"Reviewed by robin.smith@example.invalid. See {fake_posix_end_home}. File: {fake_win_apos}",
                     "metrics": {
                         "homeWinOnly": fake_win_end_home,
                         "mixedSlash": fake_win_mixed_slash,
+                        "winComma": f"File: {fake_win_comma}",
+                        "posixApos": f"File: {fake_posix_apos}",
+                        "winParen": f"File: {fake_win_paren}",
+                        "winTitle": f"File: {fake_win_title}",
+                        "winJr": f"File: {fake_win_jr}",
+                        "winTrailApos": f"File: {fake_win_trail_apos}",
+                        "winNestedApos": f"File: {fake_win_nested_apos}",
                         "koreanEmail": "robin.smith@example.invalid의 검토 완료",
                         "byReviewer": {
                             "robin.smith@example.invalid.": 201,
@@ -2234,6 +2346,8 @@ class TestPreReleaseHardeningE2E(unittest.TestCase):
                         "byPath": {
                             fake_win_space_path: 301,
                             fake_win_space_path2: 302,
+                            fake_win_apos: 303,
+                            fake_win_comma: 304,
                         },
                     },
                     "iterations": [
@@ -2277,15 +2391,24 @@ class TestPreReleaseHardeningE2E(unittest.TestCase):
                 "John Smith",
                 "Smith",
                 "Jane Doe",
+                "O'Connor",
+                "Connor",
+                "Admin",
+                "Dr. Smith",
+                "Jr.",
+                "James'",
+                "file (1).txt",
+                "robin.smith",
+                "jane.doe",
                 "private\\work.txt",
                 fake_mac_home,
                 fake_linux_home,
             ):
                 self.assertNotIn(leaked_pii, aar_prompt, f"AAR leaked PII token: {leaked_pii}")
-            # Distinct path & email dict-keys (incl. trailing period) MUST preserve both values via collision suffixes!
+            # Distinct path & email dict-keys (incl. trailing period) MUST preserve all values via collision suffixes!
             self.assertIn("[REDACTED_EMAIL].#2", aar_prompt)
             self.assertIn("[REDACTED_PATH]#2", aar_prompt)
-            for kept_val in ("201", "202", "301", "302"):
+            for kept_val in ("201", "202", "301", "302", "303", "304"):
                 self.assertIn(kept_val, aar_prompt)
 
             # 4. FMEA mechanism-aware seed dedup preserves distinct mechanisms (incl. SI case MW/mW, MΩ/mΩ, MWh/mWh!)
@@ -2310,6 +2433,8 @@ class TestPreReleaseHardeningE2E(unittest.TestCase):
                 ("Risk score > 10.", "Risk score > 100."),
                 ("Risk score > .5.", "Risk score > 5."),
                 ("오류율 > 1e3.", "오류율 > 1e6."),
+                ("Failure probability > 0.5%.", "Failure probability > 0.5."),
+                ("Failure probability > 0.5%", "Failure probability > 0.5‰"),
             )):
                 bad_eval = MockProvider(
                     name="codex",
