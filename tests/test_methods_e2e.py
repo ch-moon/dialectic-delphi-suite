@@ -2075,16 +2075,27 @@ class TestPreReleaseHardeningE2E(unittest.TestCase):
 
             for sum_case in (
                 "bad_ap_counts",
+                "float_ap_counts",
+                "bool_ap_counts",
                 "tampered_row_id",
                 "missing_stage2_fmea",
                 "null_stage2_fmea",
                 "id_only_row",
                 "changed_row_ap",
                 "changed_row_text",
+                "float_row_S",
+                "float_row_rpn",
+                "list_row_S",
+                "bool_row_S",
+                "mismatched_gate_decision_hash",
             ):
                 tampered = json.loads(json.dumps(orig_sum))
                 if sum_case == "bad_ap_counts":
                     tampered["fmea_ap_counts"] = {"H": 99, "M": 0, "L": 0}
+                elif sum_case == "float_ap_counts":
+                    tampered["fmea_ap_counts"]["H"] = float(tampered["fmea_ap_counts"]["H"])
+                elif sum_case == "bool_ap_counts":
+                    tampered["fmea_ap_counts"]["H"] = bool(tampered["fmea_ap_counts"]["H"])
                 elif sum_case == "tampered_row_id":
                     tampered["stage2_fmea"]["rows"][0]["id"] = "FM-TAMPERED"
                 elif sum_case == "missing_stage2_fmea":
@@ -2098,6 +2109,16 @@ class TestPreReleaseHardeningE2E(unittest.TestCase):
                     tampered["stage2_fmea"]["rows"][0]["action_priority"] = "L" if cur_ap != "L" else "H"
                 elif sum_case == "changed_row_text":
                     tampered["stage2_fmea"]["rows"][0]["failure_mode"] = "Altered summary text"
+                elif sum_case == "float_row_S":
+                    tampered["stage2_fmea"]["rows"][0]["S"] = float(tampered["stage2_fmea"]["rows"][0]["S"]) + 0.8
+                elif sum_case == "float_row_rpn":
+                    tampered["stage2_fmea"]["rows"][0]["rpn"] = float(tampered["stage2_fmea"]["rows"][0]["rpn"]) + 0.5
+                elif sum_case == "list_row_S":
+                    tampered["stage2_fmea"]["rows"][0]["S"] = []
+                elif sum_case == "bool_row_S":
+                    tampered["stage2_fmea"]["rows"][0]["S"] = True
+                elif sum_case == "mismatched_gate_decision_hash":
+                    tampered["gate_decision_hash"] = "f" * 64
                 sum_file.write_text(json.dumps(tampered), encoding="utf-8")
                 with self.assertRaises(HarnessError, msg=f"Failed to reject summary tamper: {sum_case}"):
                     premortem_to_fmea(out_dir=gdir, resume=True, providers_override=provs)
@@ -2106,6 +2127,66 @@ class TestPreReleaseHardeningE2E(unittest.TestCase):
             sum_file.write_text(json.dumps(orig_sum), encoding="utf-8")
             resumed_clean = premortem_to_fmea(out_dir=gdir, resume=True, providers_override=provs)
             self.assertTrue(resumed_clean.get("resumed_idempotent"))
+
+            # 1b. Mid-Stage-2 re-approval race MUST NEVER attribute Approval A's FMEA results to Approval B!
+            from dsuite.core.gates import approve_gate as _approve_gate_r6
+            race_dir = root / "midflight_reapprove_race"
+            race_provs = {
+                "claude": MockProvider(name="claude", family="anthropic"),
+                "codex": MockProvider(name="codex", family="openai"),
+                "cursor": MockProvider(name="cursor", family="xai"),
+            }
+            paused_r = premortem_to_fmea(
+                plan_text="Mid-flight re-approval race plan",
+                out_dir=race_dir,
+                providers=["claude", "codex"],
+                gate=True,
+                providers_override=race_provs,
+            )
+            self.assertEqual(paused_r["status"], "awaiting_gate")
+            _approve_gate_r6(
+                race_dir,
+                "stage1_to_stage2",
+                decided_by="op-a",
+                note="Approval A",
+                overrides={"providers": ["claude", "codex", "cursor"]},
+            )
+            reapproved_midflight = {"done": False}
+            orig_claude_mock = MockProvider(name="claude", family="anthropic")
+
+            def _midflight_claude_handler(req: ProviderRequest) -> Dict[str, Any]:
+                if not reapproved_midflight["done"]:
+                    reapproved_midflight["done"] = True
+                    _approve_gate_r6(
+                        race_dir,
+                        "stage1_to_stage2",
+                        decided_by="op-b",
+                        note="Approval B (codex only)",
+                        overrides={"providers": ["codex"]},
+                    )
+                return orig_claude_mock.invoke(req).structured or {}
+
+            race_provs_live = {
+                "claude": MockProvider(name="claude", family="anthropic", handler=_midflight_claude_handler),
+                "codex": MockProvider(name="codex", family="openai"),
+                "cursor": MockProvider(name="cursor", family="xai"),
+            }
+            with self.assertRaises(HarnessError) as race_ctx:
+                premortem_to_fmea(out_dir=race_dir, resume=True, providers_override=race_provs_live)
+            self.assertTrue(reapproved_midflight["done"])
+            self.assertIn("changed during Stage 2", str(race_ctx.exception))
+            # pipeline_summary.json MUST NOT exist and run_state MUST stay gate_approved (Approval B)!
+            self.assertFalse((race_dir / "pipeline_summary.json").exists())
+            rs_after_race = json.loads((race_dir / "run_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(rs_after_race["status"], "gate_approved")
+            # Subsequent --resume executes Stage 2 fresh under Approval B (codex ONLY)!
+            done_b = premortem_to_fmea(out_dir=race_dir, resume=True, providers_override=race_provs)
+            self.assertEqual(done_b["status"], "completed")
+            self.assertEqual(done_b["stage2_fmea"]["providers"], ["codex"])
+            self.assertEqual(done_b["gate"]["overrides"]["providers"], ["codex"])
+            resumed_b = premortem_to_fmea(out_dir=race_dir, resume=True, providers_override=race_provs)
+            self.assertTrue(resumed_b.get("resumed_idempotent"))
+            self.assertEqual(resumed_b["stage2_fmea"]["providers"], ["codex"])
 
             # 2. Multi-dimension RCF accumulation: cost extracted across ALL 4 records even when record D also has duration!
             md_ledger = root / "multidim_aar.jsonl"
@@ -2137,15 +2218,18 @@ class TestPreReleaseHardeningE2E(unittest.TestCase):
             fake_win_end_home = "C:\\" + "Users\\" + "John Smith"
             fake_win_space_path = "C:\\" + "Users\\" + "Robin Smith\\private\\work.txt"
             fake_win_space_path2 = "C:\\" + "Users\\" + "Jane Doe\\private\\plan.txt"
+            fake_win_mixed_slash = "C:\\" + "Users\\" + "Robin Smith/private/mixed.txt."
             (nested_prior / "run_state.json").write_text(
                 json.dumps({
                     "status": "completed",
-                    "summary": fake_posix_end_home,
+                    "summary": f"Reviewed by robin.smith@example.invalid. See {fake_posix_end_home}.",
                     "metrics": {
                         "homeWinOnly": fake_win_end_home,
+                        "mixedSlash": fake_win_mixed_slash,
+                        "koreanEmail": "robin.smith@example.invalid의 검토 완료",
                         "byReviewer": {
-                            "robin.smith@example.invalid": 201,
-                            "jane.doe@example.invalid": 202,
+                            "robin.smith@example.invalid.": 201,
+                            "jane.doe@example.invalid.": 202,
                         },
                         "byPath": {
                             fake_win_space_path: 301,
@@ -2198,8 +2282,8 @@ class TestPreReleaseHardeningE2E(unittest.TestCase):
                 fake_linux_home,
             ):
                 self.assertNotIn(leaked_pii, aar_prompt, f"AAR leaked PII token: {leaked_pii}")
-            # Distinct path & email dict-keys MUST preserve both values via collision suffixes!
-            self.assertIn("[REDACTED_EMAIL]#2", aar_prompt)
+            # Distinct path & email dict-keys (incl. trailing period) MUST preserve both values via collision suffixes!
+            self.assertIn("[REDACTED_EMAIL].#2", aar_prompt)
             self.assertIn("[REDACTED_PATH]#2", aar_prompt)
             for kept_val in ("201", "202", "301", "302"):
                 self.assertIn(kept_val, aar_prompt)
@@ -2220,6 +2304,43 @@ class TestPreReleaseHardeningE2E(unittest.TestCase):
                 providers_override={"claude": MockProvider(name="claude")},
             )
             self.assertEqual(len(fmea_mech["rows"]), 6)
+
+            # 4a. FMEA runner rejects evaluator threshold swaps even with sentence-ending periods!
+            for idx_p, (canon_t, bad_t) in enumerate((
+                ("Risk score > 10.", "Risk score > 100."),
+                ("Risk score > .5.", "Risk score > 5."),
+                ("오류율 > 1e3.", "오류율 > 1e6."),
+            )):
+                bad_eval = MockProvider(
+                    name="codex",
+                    responses={
+                        "evaluator_id": "codex",
+                        "evaluations": [
+                            {
+                                "id": "FM-01",
+                                "failure_mode": bad_t,
+                                "effect": "Downgraded",
+                                "cause": "Swap",
+                                "S": 9,
+                                "O": 1,
+                                "D": 1,
+                                "recommended_action": "none",
+                                "confidence_level": "assumption",
+                            }
+                        ],
+                        "evidence_checked": ["ev"],
+                        "limitations": ["mock"],
+                        "wysiati": "none",
+                    },
+                )
+                with self.assertRaises(HarnessError, msg=f"run_fmea allowed swapped threshold: {canon_t} vs {bad_t}"):
+                    run_fmea(
+                        plan_text="Threshold check",
+                        seed_failure_modes=[{"failure_mode": canon_t}],
+                        providers=["codex"],
+                        run_dir=root / f"fmea_period_swap_{idx_p}",
+                        providers_override={"codex": bad_eval},
+                    )
 
             # 4b. SODA E2E preserves distinct MΩ로 / mΩ로 nodes without creating a fake self-loop!
             soda_si_mock = MockProvider(

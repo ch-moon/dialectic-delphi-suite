@@ -32,9 +32,15 @@ UNICODE_OP_AND_UNIT_TRANSLATION = str.maketrans({
     "℉": "°F",
 })
 
-# Matches signed decimals, leading-dot decimals (.5, -.5), and scientific notation (1e3, 1.5e-3)
+# Matches signed decimals, leading-dot decimals (.5, -.5), and scientific notation (1e3, 1.5e-3).
+# Trailing lookahead forbids continuing digits, decimal continuations (.\d), and exponent
+# continuations ([eE][+-]?\d) so sentence-ending periods ("10.", ".5.", "1e3.") are NEVER dropped
+# and scientific notation never partially backtracks ("1e3." -> "1").
 NUM_CORE_PATTERN = r"(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+\-]?\d+)?"
-SIGNED_NUM_RE = re.compile(rf"(?<![A-Za-z0-9_.])[+\-]?{NUM_CORE_PATTERN}(?![0-9.])")
+_NUM_END_GUARD = r"(?![0-9]|\.\d|[eE][+\-]?\d)"
+SIGNED_NUM_RE = re.compile(rf"(?<![A-Za-z0-9_.])[+\-]?{NUM_CORE_PATTERN}{_NUM_END_GUARD}")
+# Also capture multi-dot version tuples (e.g. "1.2.3" != "1.2.4") in document order
+_VERSION_TUPLE_RE = re.compile(r"(?<![A-Za-z0-9_.])\d+(?:\.\d+){2,}(?![0-9]|\.\d)")
 
 # Comprehensive SI / IEC prefix + base / derived / compound unit grammar
 _SI_PREFIX_PAT = r"(?:da|Ki|Mi|Gi|Ti|Pi|Ei|[QRYZEPTGMkhdcmμnpfazryq])"
@@ -64,8 +70,9 @@ _STANDALONE_SI_UNIT_RE = re.compile(
 )
 
 # Quantity + attached/spaced unit symbol (stops BEFORE Korean Hangul postpositions or punctuation!)
+# `_NUM_END_GUARD` prevents `1e3.` from backtracking `1` + unit `e`.
 _QTY_UNIT_RE = re.compile(
-    rf"(?<![A-Za-z0-9_.])([+\-]?{NUM_CORE_PATTERN})[ \t]*"
+    rf"(?<![A-Za-z0-9_.])([+\-]?{NUM_CORE_PATTERN}){_NUM_END_GUARD}[ \t]*"
     r"(°[CF]|[A-Za-zΩμ][A-Za-zΩμ]*(?:/[A-Za-zΩμ]+)?)"
     r"(?![A-Za-zΩμ])"
 )
@@ -123,9 +130,24 @@ def _format_canonical_number(raw: str) -> str:
 
 
 def extract_canonical_numbers(text: str) -> List[Union[Decimal, str]]:
-    """Extract all signed decimal / leading-dot / scientific numeric values from raw text."""
+    """Extract all signed decimal / leading-dot / scientific values and dotted version tuples from raw text."""
     translated = translate_math_unicode(text)
-    return [_parse_canonical_number(m.group(0)) for m in SIGNED_NUM_RE.finditer(translated)]
+    found: List[Tuple[int, Union[Decimal, str]]] = []
+    occupied: List[Tuple[int, int]] = []
+
+    for m in _VERSION_TUPLE_RE.finditer(translated):
+        span = m.span()
+        occupied.append(span)
+        found.append((span[0], m.group(0)))
+
+    for m in SIGNED_NUM_RE.finditer(translated):
+        span = m.span()
+        if any(span[0] < oe and span[1] > os for os, oe in occupied):
+            continue
+        found.append((span[0], _parse_canonical_number(m.group(0))))
+
+    found.sort(key=lambda item: item[0])
+    return [val for _, val in found]
 
 
 def _is_case_sensitive_unit_after_num(token: str) -> bool:

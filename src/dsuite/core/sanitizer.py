@@ -88,6 +88,26 @@ _BENIGN_YAML_ENV_PREFIXES: Tuple[str, ...] = (
     "$env.",
 )
 
+# Recognized source-code receiver roots for dotted attribute lookups on spaced lowercase `=`
+# assignments (e.g. `secret = cfg.value`, `token = self.auth.token`, `auth_token = process.env.AUTH_TOKEN`),
+# preventing dotted passphrases on INI/dotenv/YAML lines from ever being misclassified as code lookups.
+_BENIGN_CODE_ATTR_ROOTS = frozenset(
+    {
+        "self", "cls", "this", "super",
+        "cfg", "config", "conf", "settings", "options", "opts", "params", "args", "kwargs",
+        "os", "sys", "env", "environ", "process", "runtime",
+        "req", "request", "resp", "response", "headers", "ctx", "context", "state",
+        "data", "payload", "body", "meta", "metadata", "result", "record", "entry", "item", "row", "obj",
+        "user", "account", "client", "server", "app", "db", "session", "auth",
+        "cred", "creds", "credentials", "vault", "store", "cache", "provider", "profile", "model",
+    }
+)
+
+_INI_CODE_KEYWORD_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:or|and|not|if|else|for|in|is|return|await|yield|lambda|def|class|new|typeof|const|let|var)(?![A-Za-z0-9_])"
+)
+_INI_CODE_SYNTAX_CHARS = frozenset("()[]{};=<>|&+*\\")
+
 _CODE_EXPR_SEGMENT = r"[A-Za-z_$][A-Za-z0-9_$]*(?:\([^()\r\n]*\)|\[[^\[\]\r\n]*\])?"
 _CODE_CALL_OR_SUBSCRIPT_RE = re.compile(
     rf"^(?:await[ \t]+)?"
@@ -97,15 +117,52 @@ _CODE_CALL_OR_SUBSCRIPT_RE = re.compile(
     r"(?:[ \t]*(?:or|\|\||\?\?)[ \t]*(?:None|null|undefined|''|\"\"|[A-Za-z_][A-Za-z0-9_.]*(?:\([^()\r\n]*\))?))?$"
 )
 _DOTTED_ATTR_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+$")
-_BARE_VAR_IDENT_RE = re.compile(r"^[a-z][a-zA-Z_]{0,31}$")
+_BARE_VAR_IDENT_RE = re.compile(r"^[a-z][a-zA-Z0-9_]{0,31}$")
+_BENIGN_CAMEL_VAR_SUFFIXES: Tuple[str, ...] = (
+    "Key", "Token", "Secret", "Password", "Passwd", "Auth", "Header", "Headers",
+    "Val", "Value", "Var", "Str", "Input", "Output", "Arg", "Param", "Cred", "Creds",
+    "Env", "Cfg", "Config", "Data", "Raw", "Text", "Body", "Buf", "Result", "Ref", "Name", "Id",
+)
+_BENIGN_SHORT_BARE_VARS = frozenset(
+    {
+        "val", "value", "var", "tok", "token", "pw", "pwd", "pass", "passwd", "password",
+        "key", "apikey", "secret", "auth", "cred", "creds", "header", "bearer", "raw",
+        "text", "line", "item", "entry", "data", "body", "payload", "result", "output",
+        "input", "arg", "param", "default", "fallback", "expected", "actual", "cached",
+        "stored", "loaded", "resolved", "computed", "derived", "parsed", "decoded",
+        "encoded", "masked", "redacted", "sanitized", "effective", "target", "source",
+        "candidate", "other", "clean", "cleaned", "prev", "curr", "next", "tmp", "buf",
+    }
+)
 
 
-def _strip_inline_code_comment(expr: str, *, require_space_before_hash: bool = False) -> str:
+def _is_benign_bare_code_var(ident: str, *, key: str = "") -> bool:
+    """Distinguish real local code variables (`api_key`, `my_var`, `authToken`) from INI secrets
+    (`correctHorseBatteryStaple`, `supersecretword`)."""
+    if not _BARE_VAR_IDENT_RE.match(ident):
+        return False
+    low = ident.lower()
+    if key and low == key.lower():
+        return True
+    if low in _BENIGN_SHORT_BARE_VARS:
+        return True
+    # snake_case variable names (contain `_`, no mixed upper+lower+digit)
+    if "_" in ident and not _segment_looks_like_secret_literal(ident):
+        return True
+    # Short camelCase code vars with at most 1 uppercase transition ending in a known code suffix
+    if not _segment_looks_like_secret_literal(ident):
+        upper_runs = sum(1 for i, c in enumerate(ident) if c.isupper() and (i == 0 or not ident[i - 1].isupper()))
+        if upper_runs == 1 and any(ident.endswith(suf) for suf in _BENIGN_CAMEL_VAR_SUFFIXES):
+            return True
+    return False
+
+
+def _strip_inline_code_comment(expr: str, *, require_space_before_hash: bool = True) -> str:
     """Strip trailing inline comments (``# ...`` or `` // ...``) outside quotes and trailing ``;,``.
 
-    When ``require_space_before_hash=True`` (YAML 1.2 §6.6 rules), ``#`` starts an inline
-    comment ONLY when preceded by whitespace or at index 0 so unquoted YAML values with
-    embedded ``#`` characters are preserved intact.
+    Requires preceding whitespace (or index 0) before ``#`` by default (YAML 1.2 §6.6 / PEP 8 /
+    INI rules) so unquoted secrets containing embedded ``#`` (without leading whitespace) are
+    never truncated into benign bare variable names.
     """
     in_single = False
     in_double = False
@@ -340,7 +397,7 @@ def _is_benign_code_lookup(
     """
     raw_expr = _strip_inline_code_comment(
         full_rest if full_rest is not None else value,
-        require_space_before_hash=is_yaml,
+        require_space_before_hash=True,
     )
     v = value.strip()
     if not raw_expr and not v:
@@ -350,6 +407,7 @@ def _is_benign_code_lookup(
     # so inline expressions like `token = auth_header; next()` are evaluated cleanly without
     # masking multi-word passphrases separated by spaces.
     stmt_expr = re.split(r"[;,)`]", raw_expr, maxsplit=1)[0].strip() if raw_expr else ""
+    has_spaced_eq = ("=" in assign_op) and ((" " in assign_op) or ("\t" in assign_op))
 
     # 1. Function / method call or subscript expression (e.g. request.headers.get("Authorization"),
     #    os.environ.get("MY_KEY"), headers["Authorization"], self.get_token().strip())
@@ -357,17 +415,26 @@ def _is_benign_code_lookup(
         if candidate and ("(" in candidate or "[" in candidate) and _CODE_CALL_OR_SUBSCRIPT_RE.match(candidate):
             return True
 
-    # 2. Dotted attribute lookup ONLY for code `=` assignments (NEVER for YAML `:` dotted passphrases).
-    if allow_dotted_attr:
+    # 2. Dotted attribute lookup ONLY on spaced non-ALL-CAPS code `=` assignments whose receiver
+    #    root is a recognized code object (e.g. `secret = cfg.value`, `token = self.auth.token`)
+    #    with <= 3 segments — NEVER for YAML `:`, ALL-CAPS INI/env keys, unspaced `=`, or
+    #    arbitrary dotted passphrases!
+    if allow_dotted_attr and has_spaced_eq and key and not key.isupper():
         for candidate in (raw_expr, stmt_expr, v):
             if candidate and _DOTTED_ATTR_RE.match(candidate):
                 segments = candidate.split(".")
-                if not any(_segment_looks_like_secret_literal(seg) for seg in segments):
+                if (
+                    2 <= len(segments) <= 3
+                    and segments[0].lower() in _BENIGN_CODE_ATTR_ROOTS
+                    and not any(_segment_looks_like_secret_literal(seg) for seg in segments)
+                ):
                     return True
 
-    # 3. Known env/config prefixes when not a secret-looking literal
-    #    On YAML `:` lines, ONLY explicit environment-variable lookups are allowed.
-    prefixes = _BENIGN_YAML_ENV_PREFIXES if is_yaml else _BENIGN_LOOKUP_PREFIXES
+    # 3. Known env/config prefixes when not a secret-looking literal.
+    #    On YAML `:`, ALL-CAPS keys, or unspaced `=` assignments, ONLY explicit env-var lookups
+    #    (`os.environ`, `os.getenv`, `process.env`, `$env:`) are allowed.
+    strict_env_only = is_yaml or (not has_spaced_eq) or (bool(key) and key.isupper())
+    prefixes = _BENIGN_YAML_ENV_PREFIXES if strict_env_only else _BENIGN_LOOKUP_PREFIXES
     low = (stmt_expr or raw_expr or v).lower()
     if any(low.startswith(prefix) for prefix in prefixes):
         tail = (stmt_expr or raw_expr or v).split(".", 1)[-1]
@@ -375,15 +442,15 @@ def _is_benign_code_lookup(
             return True
 
     # 4. Plain unquoted local code variable ONLY on spaced `=` assignment with non-ALLCAPS key
-    #    (never on YAML `:` lines!), while preserving uppercase/unspaced `.env` detection.
-    has_spaced_eq = ("=" in assign_op) and ((" " in assign_op) or ("\t" in assign_op))
+    #    (never on YAML `:` lines!), distinguishing real code variables (`api_key`, `my_var`,
+    #    `authToken`) from INI passwords (`correctHorseBatteryStaple`, `supersecretword`).
     if (
         allow_bare_var
         and stmt_expr
         and has_spaced_eq
         and key
         and not key.isupper()
-        and _BARE_VAR_IDENT_RE.match(stmt_expr)
+        and _is_benign_bare_code_var(stmt_expr, key=key)
     ):
         return True
 
@@ -511,10 +578,16 @@ _ENV_ASSIGNMENT_SQUOTED_RE = re.compile(
     r"[ \t]*=[ \t]*'((?:\\'|[^'\r\n]){8,})'"
 )
 
-# Unquoted `=` assignment (handles `.env` lines and inline key=value secrets, including embedded `#` without space)
+# Unquoted `=` assignment (handles `.env` / INI lines and inline key=value secrets, including embedded `#` without space)
 _ENV_ASSIGNMENT_UNQUOTED_RE = re.compile(
     rf"(?i)(?<![A-Za-z0-9_\-])({_SECRET_KEY_FRAGMENT})"
     r"([ \t]*=[ \t]*)([^\s'\"#,;}\]\r\n][^\s'\",;}\]\r\n]{7,})"
+)
+
+# Line-level unquoted INI / `.env` multi-word secret values (e.g. `PASSWORD = sample pass phrase`)
+_ENV_ASSIGNMENT_INI_LINE_RE = re.compile(
+    rf"(?im)^[ \t]*({_SECRET_KEY_FRAGMENT})"
+    r"([ \t]*=[ \t]*)([^'\"#\{\[\(\r\n][^\r\n]*?)(?=(?:[ \t]+#|[ \t]*(?:$|\r?\n)))"
 )
 
 # JSON / YAML quoted key-value pairs (supports spaces and embedded opposite quotes)
@@ -527,17 +600,18 @@ _STRUCTURED_ASSIGNMENT_SQUOTED_RE = re.compile(
     r"[ \t]*:[ \t]*'((?:\\'|[^'\r\n]){8,})'"
 )
 
-# YAML unquoted key-value lines (YAML 1.2 §6.6: `#` starts a comment ONLY after whitespace,
-# so embedded `#` inside unquoted scalar values is preserved intact)
+# YAML unquoted value lines supporting BOTH unquoted keys (`key: val`) AND quoted keys
+# (`'key': val`, `"key": val`, `"key":val` per YAML 1.2 §7.4.2). `#` starts a comment ONLY
+# after whitespace per YAML 1.2 §6.6 so embedded `#` inside scalar values is preserved intact.
 _STRUCTURED_ASSIGNMENT_YAML_LINE_RE = re.compile(
-    rf"(?im)^[ \t]*(?:-[ \t]+)?({_SECRET_KEY_FRAGMENT})"
-    r"([ \t]*:[ \t]+)([^'\"#\{\[\}\]\r\n][^\r\n]*?)(?=(?:[ \t]+#|[ \t]*(?:$|\r?\n)))"
+    rf"(?im)^[ \t]*(?:-[ \t]+)?(?:(['\"])({_SECRET_KEY_FRAGMENT})\1([ \t]*:[ \t]*)|({_SECRET_KEY_FRAGMENT})([ \t]*:[ \t]+))"
+    r"([^'\"#\{\[\}\]\r\n][^\r\n]*?)(?=(?:[ \t]+#|[ \t]*(?:$|\r?\n)))"
 )
 
-# YAML/inline unquoted single-token key-value pairs anywhere on a line (preserves embedded `#`)
+# YAML/inline unquoted single-token key-value pairs anywhere on a line (supports quoted or unquoted keys)
 _STRUCTURED_ASSIGNMENT_YAML_RE = re.compile(
-    rf"(?im)(?<![A-Za-z0-9_\-])({_SECRET_KEY_FRAGMENT})"
-    r"([ \t]*:[ \t]+)([^\s'\"#,\{\[\}\]\r\n][^\s'\",\{\[\}\]\r\n]{7,})(?=(?:[ \t]+#|[ \t]*(?:$|\r?\n|[,;}\]])))"
+    rf"(?im)(?<![A-Za-z0-9_\-])(?:(['\"])({_SECRET_KEY_FRAGMENT})\1([ \t]*:[ \t]*)|({_SECRET_KEY_FRAGMENT})([ \t]*:[ \t]+))"
+    r"([^\s'\"#,\{\[\}\]\r\n][^\s'\",\{\[\}\]\r\n]{7,})(?=(?:[ \t]+#|[ \t]*(?:$|\r?\n|[,;}\]])))"
 )
 
 
@@ -614,7 +688,35 @@ def scan_secrets(text: str) -> List[SecretFinding]:
                 )
             )
 
-    # 4. Unquoted `=` assignments (skips benign code identifiers, dotted lookups, and method/function calls)
+    # 4a. Unquoted INI / `.env` line-level multi-word values (e.g. `PASSWORD = sample pass phrase`)
+    #     Skips lines containing code operators/keywords so Python expressions never false-positive.
+    for match in _ENV_ASSIGNMENT_INI_LINE_RE.finditer(text):
+        val_span = match.span(3)
+        if _overlaps(val_span, occupied):
+            continue
+        key = match.group(1)
+        assign_op = match.group(2)
+        val = match.group(3).strip()
+        if len(val) < 8 or (" " not in val and "\t" not in val):
+            continue
+        if any(ch in _INI_CODE_SYNTAX_CHARS for ch in val) or _INI_CODE_KEYWORD_RE.search(val):
+            continue
+        if _is_placeholder(val) or _is_benign_code_lookup(
+            val, key=key, assign_op=assign_op, full_rest=val, allow_bare_var=False, allow_dotted_attr=False
+        ):
+            continue
+        occupied.append(val_span)
+        findings.append(
+            SecretFinding(
+                kind="env_secret_assignment",
+                line=_line_number(text, match.start(1)),
+                start=val_span[0],
+                end=val_span[1],
+                preview=f"{key}={_mask_preview(val)}",
+            )
+        )
+
+    # 4b. Unquoted `=` assignments (skips benign code identifiers, recognized-root dotted lookups, and calls)
     for match in _ENV_ASSIGNMENT_UNQUOTED_RE.finditer(text):
         val_span = match.span(3)
         if _overlaps(val_span, occupied):
@@ -631,7 +733,7 @@ def scan_secrets(text: str) -> List[SecretFinding]:
             key=key,
             assign_op=assign_op,
             full_rest=full_rest,
-            allow_dotted_attr=not (key.isupper() and assign_op == "="),
+            allow_dotted_attr=True,
         ):
             continue
         occupied.append(val_span)
@@ -665,17 +767,17 @@ def scan_secrets(text: str) -> List[SecretFinding]:
                 )
             )
 
-    # 6a. YAML unquoted key-value lines (catches single-word, dotted, `#`-containing, and
-    #     space-containing YAML secrets; skips Python/TS type annotations like
-    #     `api_key: Optional[str] = None` / `token: str = ""` and NEVER treats dotted YAML
-    #     scalars or bare words as code variables)
+    # 6a. YAML unquoted value lines with EITHER unquoted OR quoted keys (catches single-word,
+    #     dotted, `#`-containing, and multi-word YAML secrets; skips Python/TS type annotations
+    #     like `api_key: Optional[str] = None` and NEVER treats dotted YAML scalars as code)
     for match in _STRUCTURED_ASSIGNMENT_YAML_LINE_RE.finditer(text):
-        val_span = match.span(3)
+        val_span = match.span(6)
         if _overlaps(val_span, occupied):
             continue
-        key = match.group(1)
-        assign_op = match.group(2)
-        val = match.group(3).strip()
+        key = match.group(2) if match.group(2) is not None else match.group(4)
+        key_start = match.start(2) if match.group(2) is not None else match.start(4)
+        assign_op = match.group(3) if match.group(3) is not None else match.group(5)
+        val = match.group(6).strip()
         if len(val) < 8:
             continue
         if (
@@ -696,21 +798,22 @@ def scan_secrets(text: str) -> List[SecretFinding]:
         findings.append(
             SecretFinding(
                 kind="inline_secret_assignment",
-                line=_line_number(text, match.start(1)),
+                line=_line_number(text, key_start),
                 start=val_span[0],
                 end=val_span[1],
                 preview=f"{key}={_mask_preview(val)}",
             )
         )
 
-    # 6b. YAML/inline unquoted single-token assignments anywhere on a line (never skips bare/dotted words)
+    # 6b. YAML/inline unquoted single-token assignments anywhere on a line (quoted or unquoted keys)
     for match in _STRUCTURED_ASSIGNMENT_YAML_RE.finditer(text):
-        val_span = match.span(3)
+        val_span = match.span(6)
         if _overlaps(val_span, occupied):
             continue
-        key = match.group(1)
-        assign_op = match.group(2)
-        val = match.group(3)
+        key = match.group(2) if match.group(2) is not None else match.group(4)
+        key_start = match.start(2) if match.group(2) is not None else match.start(4)
+        assign_op = match.group(3) if match.group(3) is not None else match.group(5)
+        val = match.group(6)
         if (
             _is_placeholder(val)
             or _is_python_type_annotation_rhs(val, key=key)
@@ -729,7 +832,7 @@ def scan_secrets(text: str) -> List[SecretFinding]:
         findings.append(
             SecretFinding(
                 kind="inline_secret_assignment",
-                line=_line_number(text, match.start(1)),
+                line=_line_number(text, key_start),
                 start=val_span[0],
                 end=val_span[1],
                 preview=f"{key}={_mask_preview(val)}",

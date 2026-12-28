@@ -426,7 +426,18 @@ class TestSanitizerSecretScanner(unittest.TestCase):
             'password: correct.horse.battery.staple',
             'password: blue#OrangeRose345',
             'password: supersecretword#42',
+            "'password': supersecretword#42",
+            '"password": correct.horse.battery.staple',
+            '"password":supersecretword#42',
             'PASSWORD=correct.horse.battery.staple',
+            'PASSWORD = correct.horse.battery.staple',
+            'password=correct.horse.battery.staple',
+            'password = correct.horse.battery.staple',
+            'password = blue#OrangeRose345',
+            'password = correctHorseBatteryStaple',
+            'password = supersecretword',
+            'PASSWORD = sample pass phrase',
+            'password = sample pass phrase',
             'PASSWORD=blue#OrangeRose345',
             'api_key: str = "realProductionSecret999"',
             '{"password": "sample pass phrase"}',
@@ -440,6 +451,20 @@ class TestSanitizerSecretScanner(unittest.TestCase):
                 self.assertNotIn("#42", red_s)
                 self.assertNotIn("OrangeRose345", red_s)
                 self.assertNotIn("battery.staple", red_s)
+                self.assertNotIn("BatteryStaple", red_s)
+
+        # Quoted YAML key & spaced INI secrets inside --read-path files MUST fail closed before staging!
+        with tempfile.TemporaryDirectory() as tmp_cfg:
+            for fname, body in (
+                ("quoted_yaml.yml", "'password': supersecretword#42\n"),
+                ("dquoted_yaml.yml", '"password": correct.horse.battery.staple\n'),
+                ("spaced_ini.ini", "PASSWORD = correct.horse.battery.staple\n"),
+                ("lower_ini.ini", "password=correct.horse.battery.staple\n"),
+            ):
+                cf = Path(tmp_cfg) / fname
+                cf.write_text(body, encoding="utf-8")
+                with self.assertRaises(SecretLeakError, msg=f"read_path failed to block {fname}"):
+                    scan_read_paths_for_secrets([cf])
 
         # YAML inline comment preceded by whitespace survives redaction while embedded `#42` is fully redacted
         red_yaml_comment, cnt_yc = sanitize_text(
@@ -487,15 +512,18 @@ class TestSanitizerSecretScanner(unittest.TestCase):
         self.assertEqual(code_cnt, 0)
         self.assertEqual(out_code, benign_code)
 
-        # Round-4 regression guard: ZERO false positives across all production src/dsuite/**/*.py modules!
-        prod_py_files = sorted((_SRC_DIR / "dsuite").rglob("*.py"))
-        self.assertGreaterEqual(len(prod_py_files), 40)
+        # Round-4/6 regression guard: ZERO false positives across all production src/dsuite .py & .json files!
+        prod_files = sorted(
+            p for p in (_SRC_DIR / "dsuite").rglob("*")
+            if p.is_file() and p.suffix in (".py", ".json")
+        )
+        self.assertGreaterEqual(len(prod_files), 55)
         prod_fp: List[str] = []
-        for py_file in prod_py_files:
-            findings_py = scan_secrets(py_file.read_text(encoding="utf-8"))
-            if findings_py:
-                prod_fp.append(f"{py_file.relative_to(_SRC_DIR).as_posix()}: {findings_py}")
-        self.assertEqual(prod_fp, [], f"Sanitizer false positives in production modules: {prod_fp}")
+        for src_file in prod_files:
+            findings_src = scan_secrets(src_file.read_text(encoding="utf-8"))
+            if findings_src:
+                prod_fp.append(f"{src_file.relative_to(_SRC_DIR).as_posix()}: {findings_src}")
+        self.assertEqual(prod_fp, [], f"Sanitizer false positives in production files: {prod_fp}")
 
         # scan_read_paths_for_secrets blocks .env, secrets (incl. UTF-16/UTF-32), >max_files, and >max_bytes
         # (size cap checked BEFORE binary classification; error NEVER suggests --redact!)

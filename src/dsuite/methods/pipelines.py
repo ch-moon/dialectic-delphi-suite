@@ -47,32 +47,117 @@ from dsuite.core.gates import (
     write_gate_summary_md,
 )
 from dsuite.core.isolation import HarnessError
+from dsuite.core.profiles import resolve_provider_name
 from dsuite.core.report_html import write_report_html
 from dsuite.core.sanitizer import sanitize_text
 from dsuite.core.schemas import load_builtin_schema, validate_payload
+from dsuite.math_engines.fmea import fmea_action_priority
 from dsuite.methods.quant_runners import run_fmea, run_premortem
 from dsuite.providers.base import ProviderAdapter
 
 
+def _require_strict_int(
+    val: Any,
+    *,
+    field: str,
+    label: str,
+    row_id: Any,
+    min_val: Optional[int] = None,
+    max_val: Optional[int] = None,
+) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise HarnessError(
+            f"Corrupted {label}: row {row_id!r} field {field!r} must be a strict integer, "
+            f"got {val!r} ({type(val).__name__})."
+        )
+    if min_val is not None and val < min_val:
+        raise HarnessError(
+            f"Corrupted {label}: row {row_id!r} field {field!r}={val} is below minimum {min_val}."
+        )
+    if max_val is not None and val > max_val:
+        raise HarnessError(
+            f"Corrupted {label}: row {row_id!r} field {field!r}={val} exceeds maximum {max_val}."
+        )
+    return val
+
+
+def _require_strict_str(
+    val: Any,
+    *,
+    field: str,
+    label: str,
+    row_id: Any,
+    allow_empty: bool = False,
+) -> str:
+    if not isinstance(val, str):
+        raise HarnessError(
+            f"Corrupted {label}: row {row_id!r} field {field!r} must be a string, "
+            f"got {type(val).__name__}."
+        )
+    if not allow_empty and not val.strip():
+        raise HarnessError(f"Corrupted {label}: row {row_id!r} field {field!r} must be non-empty.")
+    return val
+
+
+def _strict_ap_counts_equal(actual: Any, expected: Mapping[str, int]) -> bool:
+    """Compare AP count dicts with strict integer typing (rejecting float 1.0 or bool True)."""
+    if not isinstance(actual, Mapping):
+        return False
+    if set(actual.keys()) != set(expected.keys()):
+        return False
+    for k, exp_v in expected.items():
+        v = actual.get(k)
+        if isinstance(v, bool) or not isinstance(v, int) or v != exp_v:
+            return False
+    return True
+
+
+def _extract_approved_decision_hash(gate: Optional[Mapping[str, Any]]) -> Optional[str]:
+    if not isinstance(gate, Mapping) or gate.get("status") != "approved":
+        return None
+    history = gate.get("decision_history")
+    if not isinstance(history, list) or not history or not isinstance(history[-1], Mapping):
+        return None
+    dec_hash = history[-1].get("decision_hash")
+    return str(dec_hash) if isinstance(dec_hash, str) and dec_hash.strip() else None
+
+
 def _canonical_fmea_row_signature(row: Any, *, label: str) -> tuple:
-    """Extract required canonical FMEA row fields for strict summary vs disk integrity verification."""
+    """Extract and strictly type-validate canonical FMEA row fields (S/O/D in 1..10, rpn==S*O*D, AIAG-VDA AP)."""
     if not isinstance(row, Mapping):
         raise HarnessError(f"Corrupted {label}: expected row object, got {type(row).__name__}.")
     required = ("id", "failure_mode", "action_priority", "S", "O", "D", "rpn")
     missing = [k for k in required if k not in row or row[k] is None]
     if missing:
         raise HarnessError(f"Corrupted {label}: row {row.get('id')!r} is missing required field(s): {missing}.")
-    return (
-        str(row["id"]),
-        str(row["failure_mode"]),
-        str(row["action_priority"]),
-        int(row["S"]),
-        int(row["O"]),
-        int(row["D"]),
-        int(row["rpn"]),
-        str(row.get("effect") or ""),
-        str(row.get("cause") or ""),
-    )
+
+    rid = _require_strict_str(row["id"], field="id", label=label, row_id=row.get("id"))
+    fm_name = _require_strict_str(row["failure_mode"], field="failure_mode", label=label, row_id=rid)
+    ap = _require_strict_str(row["action_priority"], field="action_priority", label=label, row_id=rid)
+    if ap not in ("H", "M", "L"):
+        raise HarnessError(f"Corrupted {label}: row {rid!r} invalid action_priority {ap!r}.")
+
+    s_val = _require_strict_int(row["S"], field="S", label=label, row_id=rid, min_val=1, max_val=10)
+    o_val = _require_strict_int(row["O"], field="O", label=label, row_id=rid, min_val=1, max_val=10)
+    d_val = _require_strict_int(row["D"], field="D", label=label, row_id=rid, min_val=1, max_val=10)
+    rpn_val = _require_strict_int(row["rpn"], field="rpn", label=label, row_id=rid, min_val=1, max_val=1000)
+
+    if rpn_val != s_val * o_val * d_val:
+        raise HarnessError(
+            f"Corrupted {label}: row {rid!r} rpn={rpn_val} != S*O*D ({s_val}*{o_val}*{d_val}={s_val * o_val * d_val})."
+        )
+    expected_ap = fmea_action_priority(s_val, o_val, d_val)
+    if ap != expected_ap:
+        raise HarnessError(
+            f"Corrupted {label}: row {rid!r} action_priority={ap!r} does not match AIAG-VDA 2019 "
+            f"table for S={s_val}, O={o_val}, D={d_val} (expected {expected_ap!r})."
+        )
+
+    eff_raw = row.get("effect")
+    effect = "" if eff_raw is None else _require_strict_str(eff_raw, field="effect", label=label, row_id=rid, allow_empty=True)
+    cause_raw = row.get("cause")
+    cause = "" if cause_raw is None else _require_strict_str(cause_raw, field="cause", label=label, row_id=rid, allow_empty=True)
+    return (rid, fm_name, ap, s_val, o_val, d_val, rpn_val, effect, cause)
 
 
 def _assert_run_id_agreement(
@@ -188,6 +273,19 @@ def delphi_to_dialectic(
                 expected_config_sha256=s2_cfg_sha,
                 run_state=existing_state,
             )
+            current_dec_hash = _extract_approved_decision_hash(existing_gate)
+            saved_dec_hash = saved_manifest.get("gate_decision_hash")
+            if not isinstance(saved_dec_hash, str) or saved_dec_hash != current_dec_hash:
+                raise HarnessError(
+                    f"Approval attribution mismatch on completed delphi-to-dialectic resume in {target_dir_candidate}: "
+                    f"Stage 2 handoff_manifest decision_hash ({saved_dec_hash!r}) != current gate ({current_dec_hash!r})."
+                )
+            rs_saved_dec_hash = existing_state.get("gate_decision_hash")
+            if rs_saved_dec_hash is not None and rs_saved_dec_hash != current_dec_hash:
+                raise HarnessError(
+                    f"Approval attribution mismatch in run_state.json for {target_dir_candidate}: "
+                    f"recorded Stage 2 decision_hash ({rs_saved_dec_hash!r}) != current gate ({current_dec_hash!r})."
+                )
 
         out: Dict[str, Any] = {
             "status": "completed",
@@ -420,6 +518,7 @@ def delphi_to_dialectic(
     # Stage 2: Lock validated 00_anchor_lock.json + handoff_manifest.json
     gate_overrides = validate_gate_overrides((active_gate or {}).get("overrides"), gate_id=gate_id) or {}
     gate_note = (active_gate or {}).get("note")
+    exec_decision_hash = _extract_approved_decision_hash(active_gate) if gate_enforced else None
     eff_goal = gate_overrides.get("goal_override") or base_goal_for_cfg
     eff_persona = gate_overrides.get("persona_override") or base_persona_for_cfg
 
@@ -486,6 +585,32 @@ def delphi_to_dialectic(
     anchor_schema = load_builtin_schema("anchor_schema.json")[1]
     validate_payload(anchor, anchor_schema, label="Delphi->Dialectic Anchor Lock")
 
+    # Re-verify current gate before committing Stage 2 completion so mid-Stage-2 re-approval/rejection
+    # can NEVER attribute prior execution outputs to a different approval decision!
+    if gate_enforced:
+        fresh_gate = load_gate(target_dir, gate_id)
+        fresh_state = load_run_state_strict(target_dir)
+        if fresh_gate is None or fresh_gate.get("status") != "approved":
+            raise HarnessError(
+                f"Gate '{gate_id}' is no longer approved before Stage 2 completion in {target_dir}; "
+                "refusing to finalize delphi-to-dialectic."
+            )
+        assert_gate_binding(
+            fresh_gate,
+            expected_pipeline="delphi-to-dialectic",
+            expected_run_id=run_id,
+            expected_stage1_sha256=stage1_sha,
+            expected_config_sha256=stage2_config_sha,
+            run_state=fresh_state,
+        )
+        fresh_dec_hash = _extract_approved_decision_hash(fresh_gate)
+        if fresh_dec_hash != exec_decision_hash:
+            raise HarnessError(
+                f"Gate '{gate_id}' changed during delphi-to-dialectic Stage 2 execution "
+                f"(started under {exec_decision_hash!r}, current {fresh_dec_hash!r}). "
+                "Refusing to attribute Stage 2 output to a different approval; re-run --resume."
+            )
+
     anchor_path = atomic_write_json(target_dir / "00_anchor_lock.json", anchor)
 
     gate_is_approved = bool(active_gate and active_gate.get("status") == "approved")
@@ -498,6 +623,7 @@ def delphi_to_dialectic(
         "anchor_lock": str(anchor_path),
         "context_brief": str(context_path),
         "gate_approved": active_gate["gate_id"] if gate_is_approved else None,
+        "gate_decision_hash": exec_decision_hash if gate_is_approved else None,
         "gate_note": gate_note if gate_is_approved else None,
         "next_steps": [
             f"1. Review/refine {anchor_path}",
@@ -516,6 +642,7 @@ def delphi_to_dialectic(
                 "run_id": run_id,
                 "anchor_lock": str(anchor_path),
                 "gate_approved": gate_is_approved,
+                "gate_decision_hash": exec_decision_hash,
             },
         )
 
@@ -611,12 +738,12 @@ def premortem_to_fmea(
             "M": sum(1 for sig in disk_sigs if sig[2] == "M"),
             "L": sum(1 for sig in disk_sigs if sig[2] == "L"),
         }
-        if saved_fmea.get("ap_counts") != recomputed_ap:
+        if not _strict_ap_counts_equal(saved_fmea.get("ap_counts"), recomputed_ap):
             raise HarnessError(
                 f"Corrupted stage2_fmea/fmea_result.json ap_counts ({saved_fmea.get('ap_counts')!r}) != "
                 f"recomputed counts ({recomputed_ap!r}) in {pipe_dir_candidate}."
             )
-        if saved_sum.get("fmea_ap_counts") != recomputed_ap:
+        if not _strict_ap_counts_equal(saved_sum.get("fmea_ap_counts"), recomputed_ap):
             raise HarnessError(
                 f"Pipeline summary integrity check failed on completed resume in {pipe_dir_candidate}: "
                 f"pipeline_summary.json fmea_ap_counts ({saved_sum.get('fmea_ap_counts')!r}) != "
@@ -629,7 +756,7 @@ def premortem_to_fmea(
                 f"Pipeline summary integrity check failed on completed resume in {pipe_dir_candidate}: "
                 "required 'stage2_fmea' object is missing or null."
             )
-        if sum_stage2.get("ap_counts") != recomputed_ap:
+        if not _strict_ap_counts_equal(sum_stage2.get("ap_counts"), recomputed_ap):
             raise HarnessError(
                 f"Pipeline summary stage2_fmea ap_counts does not match on-disk fmea_result.json in {pipe_dir_candidate}."
             )
@@ -661,6 +788,14 @@ def premortem_to_fmea(
                 f"Pipeline summary high_priority_failure_modes does not match on-disk fmea_result.json AP=H rows "
                 f"in {pipe_dir_candidate}."
             )
+        pm_cnt = saved_sum.get("premortem_findings_count")
+        expected_pm_cnt = len(saved_pm.get("failure_modes", [])) if isinstance(saved_pm.get("failure_modes"), list) else None
+        if expected_pm_cnt is not None and pm_cnt is not None:
+            if isinstance(pm_cnt, bool) or not isinstance(pm_cnt, int) or pm_cnt != expected_pm_cnt:
+                raise HarnessError(
+                    f"Pipeline summary premortem_findings_count ({pm_cnt!r}) does not match "
+                    f"Stage 1 failure_modes count ({expected_pm_cnt}) in {pipe_dir_candidate}."
+                )
 
         s1_run_id = _assert_run_id_agreement(
             saved_s1.get("run_id"),
@@ -704,6 +839,57 @@ def premortem_to_fmea(
                 expected_config_sha256=s2_cfg_sha,
                 run_state=existing_state,
             )
+            current_dec_hash = _extract_approved_decision_hash(existing_gate)
+            saved_dec_hash = saved_sum.get("gate_decision_hash") or _extract_approved_decision_hash(
+                saved_sum.get("gate") if isinstance(saved_sum.get("gate"), Mapping) else None
+            )
+            if not isinstance(saved_dec_hash, str) or saved_dec_hash != current_dec_hash:
+                raise HarnessError(
+                    f"Approval attribution mismatch on completed premortem-to-fmea resume in {pipe_dir_candidate}: "
+                    f"saved Stage 2 decision_hash ({saved_dec_hash!r}) != current gate ({current_dec_hash!r}). "
+                    "Refusing to attribute prior Stage 2 output to a different approval."
+                )
+            rs_saved_dec_hash = existing_state.get("gate_decision_hash")
+            if rs_saved_dec_hash is not None and rs_saved_dec_hash != current_dec_hash:
+                raise HarnessError(
+                    f"Approval attribution mismatch in run_state.json for {pipe_dir_candidate}: "
+                    f"recorded Stage 2 decision_hash ({rs_saved_dec_hash!r}) != current gate ({current_dec_hash!r})."
+                )
+            # Cross-verify effective approval overrides (providers / severity_policy / profile / note)
+            # against saved Stage 2 execution provenance & on-disk fmea_result.json!
+            cur_ov = validate_gate_overrides(existing_gate.get("overrides"), gate_id=gate_id) or {}
+            exp_prof = str(cur_ov.get("profile") or chk_profile)
+            exp_sev = str(cur_ov.get("severity_policy") or chk_sev)
+            exp_raw_provs = cur_ov.get("providers") or chk_provs
+            exp_resolved_provs = [
+                resolve_provider_name(str(p).strip(), profile=exp_prof)
+                for p in exp_raw_provs
+            ]
+            if saved_fmea.get("severity_policy") != exp_sev:
+                raise HarnessError(
+                    f"Approval attribution mismatch in {pipe_dir_candidate}: "
+                    f"fmea_result.json severity_policy ({saved_fmea.get('severity_policy')!r}) != approved ({exp_sev!r})."
+                )
+            if exp_resolved_provs and saved_fmea.get("providers") != exp_resolved_provs:
+                raise HarnessError(
+                    f"Approval attribution mismatch in {pipe_dir_candidate}: "
+                    f"fmea_result.json providers ({saved_fmea.get('providers')!r}) != approved ({exp_resolved_provs!r})."
+                )
+            if sum_stage2.get("providers") != saved_fmea.get("providers") or sum_stage2.get("severity_policy") != saved_fmea.get("severity_policy"):
+                raise HarnessError(
+                    f"Pipeline summary stage2_fmea execution metadata does not match on-disk fmea_result.json in {pipe_dir_candidate}."
+                )
+            saved_prov = saved_sum.get("gate_execution_provenance")
+            if isinstance(saved_prov, Mapping):
+                if (
+                    saved_prov.get("decision_hash") != current_dec_hash
+                    or saved_prov.get("profile") != exp_prof
+                    or saved_prov.get("severity_policy") != exp_sev
+                    or (exp_resolved_provs and saved_prov.get("providers") != exp_resolved_provs)
+                ):
+                    raise HarnessError(
+                        f"Pipeline summary gate_execution_provenance mismatch in {pipe_dir_candidate}."
+                    )
             saved_sum["gate"] = existing_gate
         saved_sum["resumed_idempotent"] = True
         return saved_sum
@@ -956,6 +1142,7 @@ def premortem_to_fmea(
     # Stage 2: Execute official AIAG-VDA 2019 FMEA using pinned Stage 1 failure modes & gate note!
     gate_overrides = validate_gate_overrides((active_gate or {}).get("overrides"), gate_id=gate_id) or {}
     gate_note = (active_gate or {}).get("note")
+    exec_decision_hash = _extract_approved_decision_hash(active_gate) if gate_enforced else None
     final_severity_policy = str(gate_overrides.get("severity_policy") or eff_severity_policy)
     final_providers = gate_overrides.get("providers") or eff_providers
     final_profile = str(gate_overrides.get("profile") or eff_profile)
@@ -974,6 +1161,34 @@ def premortem_to_fmea(
         strict_mock_only=strict_mock_only,
         gate_note=gate_note,
     )
+
+    # Re-verify current gate BEFORE writing pipeline_summary.json or marking run_state.json
+    # `completed` so a mid-Stage-2 re-approval or rejection NEVER attributes prior Stage 2
+    # results to a different approval decision!
+    if gate_enforced:
+        fresh_gate = load_gate(pipe_dir, gate_id)
+        fresh_state = load_run_state_strict(pipe_dir)
+        if fresh_gate is None or fresh_gate.get("status") != "approved":
+            raise HarnessError(
+                f"Gate '{gate_id}' is no longer approved after Stage 2 execution in {pipe_dir}; "
+                "refusing to finalize premortem-to-fmea."
+            )
+        assert_gate_binding(
+            fresh_gate,
+            expected_pipeline="premortem-to-fmea",
+            expected_run_id=run_id,
+            expected_stage1_sha256=stage1_sha,
+            expected_config_sha256=stage2_config_sha,
+            run_state=fresh_state,
+        )
+        fresh_dec_hash = _extract_approved_decision_hash(fresh_gate)
+        if fresh_dec_hash != exec_decision_hash:
+            raise HarnessError(
+                f"Gate '{gate_id}' changed during Stage 2 FMEA execution "
+                f"(started under decision_hash={exec_decision_hash!r}, current={fresh_dec_hash!r}). "
+                "Refusing to attribute Stage 2 output to a different approval; re-run --resume "
+                "to execute Stage 2 under the latest approval."
+            )
 
     high_items = [r for r in fmea_res["rows"] if r["action_priority"] == "H"]
     p_md = atomic_write_text(
@@ -1031,6 +1246,15 @@ def premortem_to_fmea(
     }
     if active_gate is not None:
         summary["gate"] = active_gate
+        summary["gate_decision_hash"] = exec_decision_hash
+        summary["gate_execution_provenance"] = {
+            "gate_id": gate_id,
+            "decision_hash": exec_decision_hash,
+            "providers": list(fmea_res.get("providers") or []),
+            "profile": final_profile,
+            "severity_policy": final_severity_policy,
+            "note": gate_note or "",
+        }
 
     # Write pipeline_summary.json AFTER populating complete `artifacts`!
     p_json = atomic_write_json(p_json_path, summary)
@@ -1045,6 +1269,7 @@ def premortem_to_fmea(
                 "fmea_ap_counts": fmea_res["ap_counts"],
                 "pipeline_summary": str(p_json),
                 "gate_approved": bool(active_gate and active_gate.get("status") == "approved"),
+                "gate_decision_hash": exec_decision_hash,
             },
         )
     return summary

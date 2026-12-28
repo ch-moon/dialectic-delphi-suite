@@ -1862,7 +1862,12 @@ _AAR_PII_KEY_SUBSTRINGS: Tuple[str, ...] = (
     "osuser",
     "os_user",
     "username",
+    "user_name",
     "decided_by",
+    "decidedby",
+    "filepath",
+    "homedir",
+    "home_dir",
 )
 
 # Matches Windows & POSIX absolute user-home paths INCLUDING spaces in usernames or subdirectories
@@ -1872,21 +1877,26 @@ _PATH_STOPWORDS = (
     r"and|or|to|from|in|on|at|with|for|the|is|are|was|were|has|have|had|by|as|of|but|not|"
     r"that|this|failed|passed|completed|ran|exited|returned|when|where|while"
 )
-_SEG_WIN = rf"[^\s\\/\r\n\"'`,;)\]}}>:]+(?:[ ](?!(?:{_PATH_STOPWORDS})\b)[^\s\\/\r\n\"'`,;)\]}}>:]+){{0,4}}"
-_SEG_POSIX = rf"[^\s/\\\r\n\"'`,;)\]}}>:]+(?:[ ](?!(?:{_PATH_STOPWORDS})\b)[^\s/\\\r\n\"'`,;)\]}}>:]+){{0,4}}"
+_SEG_WIN = rf"[^\s\\/\r\n\"'`,;)\]}}>:]+(?:[ ](?!(?:{_PATH_STOPWORDS})\b)[^\s\\/\r\n\"'`,;)\]}}>:]+){{0,6}}"
+_SEG_POSIX = rf"[^\s/\\\r\n\"'`,;)\]}}>:]+(?:[ ](?!(?:{_PATH_STOPWORDS})\b)[^\s/\\\r\n\"'`,;)\]}}>:]+){{0,6}}"
 _LEAF_WIN = rf"(?:{_SEG_WIN}\.[A-Za-z0-9]{{1,10}}|{_SEG_WIN})"
 _LEAF_POSIX = rf"(?:{_SEG_POSIX}\.[A-Za-z0-9]{{1,10}}|{_SEG_POSIX})"
 
 _HOME_PATH_RE = re.compile(
-    rf"(?:[A-Za-z]:\\Users\\(?:{_SEG_WIN}\\)*{_LEAF_WIN}"
-    rf"|[A-Za-z]:/Users/(?:{_SEG_POSIX}/)*{_LEAF_POSIX}"
+    rf"(?:[A-Za-z]:[\\/]Users[\\/](?:{_SEG_WIN}[\\/])*{_LEAF_WIN}"
     rf"|/Users/(?:{_SEG_POSIX}/)*{_LEAF_POSIX}"
     rf"|/home/(?:{_SEG_POSIX}/)*{_LEAF_POSIX})",
     re.IGNORECASE,
 )
 
+# Distinguish internal domain dots from sentence-ending punctuation (e.g. "user@example.invalid.")
 _EMAIL_RE = re.compile(
-    r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}(?![A-Za-z0-9.\-])"
+    r"(?<![A-Za-z0-9._%+\-])"
+    r"[A-Za-z0-9._%+\-]+"
+    r"@"
+    r"(?:[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?\.)+"
+    r"(?:xn--[A-Za-z0-9\-]{2,59}|[A-Za-z]{2,63})"
+    r"(?![A-Za-z0-9])(?!\.[A-Za-z0-9])"
 )
 
 

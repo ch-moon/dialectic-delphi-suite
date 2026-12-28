@@ -532,20 +532,31 @@ class TestFMEAEngine(unittest.TestCase):
         self.assertTrue(fmea_names_compatible("Latency > 200 ms", "Latency over 200 ms"))
         self.assertFalse(fmea_names_compatible("Latency > 200 ms", "Latency under 200 ms"))
         self.assertTrue(fmea_names_compatible("Data loss", "Data loss during disk crash"))
-        # Round-5 FMEA numeric & preposition & general SI guards:
+        # Round-5/6 FMEA numeric (incl. sentence-ending periods & scientific notation), preposition & SI guards:
         self.assertFalse(fmea_names_compatible("출력 > .5 MW", "출력 > 5 MW"))
         self.assertFalse(fmea_names_compatible("출력 > 1e3 W", "출력 > 1e6 W"))
+        self.assertFalse(fmea_names_compatible("Risk score > 10.", "Risk score > 100."))
+        self.assertFalse(fmea_names_compatible("Risk score > .5.", "Risk score > 5."))
+        self.assertFalse(fmea_names_compatible("오류율 > 1e3.", "오류율 > 1e6."))
+        self.assertFalse(fmea_names_compatible("오류율 > 1.5e-3.", "오류율 > 1.5e-6."))
+        self.assertFalse(fmea_names_compatible("출력 > 1e3 W.", "출력 > 1e6 W."))
+        self.assertFalse(fmea_names_compatible("TLS 1.2.3", "TLS 1.2.4"))
+        self.assertTrue(fmea_names_compatible("Risk score > 10.", "Risk score > 10"))
         self.assertTrue(fmea_names_compatible("출력 > .5 MW", "출력 > 0.5 MW"))
+        self.assertTrue(fmea_names_compatible("출력 > .5 MW.", "출력 > 0.5 MW"))
         self.assertTrue(fmea_names_compatible("출력 > 1e3 W", "출력 > 1000 W"))
         self.assertFalse(fmea_names_compatible("출력 > 0.5 MW", "출력 초과"))
         self.assertFalse(fmea_names_compatible("저항을 1 MΩ로 제한", "저항을 1 mΩ로 제한"))
         self.assertFalse(fmea_names_compatible("에너지를 1 MWh로 제한", "에너지를 1 mWh로 제한"))
         self.assertTrue(fmea_names_compatible("Refresh token race under peak load", "Refresh token race"))
         self.assertTrue(fmea_names_compatible("Failover over primary region", "Failover"))
-        # Strict aggregation MUST reject H->L downgrade from .5 MW vs 5 MW and 1e3 W vs 1e6 W!
+        # Strict aggregation MUST reject H->L downgrade across .5/5, 1e3/1e6, and sentence-period thresholds!
         for canon_label, bad_label in (
             ("출력 > .5 MW", "출력 > 5 MW"),
             ("출력 > 1e3 W", "출력 > 1e6 W"),
+            ("Risk score > 10.", "Risk score > 100."),
+            ("Risk score > .5.", "Risk score > 5."),
+            ("오류율 > 1e3.", "오류율 > 1e6."),
         ):
             with self.assertRaises(ValueError):
                 fmea_aggregate_ratings(
