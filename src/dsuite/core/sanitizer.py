@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -107,6 +108,121 @@ _BINARY_FALLBACK_OP_RE = re.compile(r"^(.*?)[ \t]+(or|and|\|\||\?\?)[ \t]+(.*?)$
 _TERNARY_EXPR_RE = re.compile(r"^(.+?)[ \t]+if[ \t]+(.+?)[ \t]+else[ \t]+(.+)$")
 _CODE_STATEMENT_MARKERS: Tuple[str, ...] = ("==", "!=", "<=", ">=", "=>", "->", "&&", "||", ";")
 
+_CONFIG_FILE_EXTS = frozenset({".ini", ".cfg", ".conf", ".env", ".properties", ".toml", ".yaml", ".yml", ".json"})
+_INI_FILE_EXTS = frozenset({".ini", ".cfg", ".conf", ".properties"})
+_SOURCE_CODE_EXTS = frozenset({".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go", ".rs", ".java", ".kt", ".c", ".cpp", ".h", ".hpp", ".cs", ".rb", ".php", ".swift"})
+_INI_SECTION_HEADER_RE = re.compile(r"(?m)^[ \t]*\[[A-Za-z0-9_.\-:/ ]{1,80}\][ \t]*$")
+_SOURCE_CODE_MARKER_RE = re.compile(
+    r"(?m)^[ \t]*(?:def[ \t]+[A-Za-z_]|class[ \t]+[A-Za-z_]|import[ \t]+[A-Za-z_]|from[ \t]+[A-Za-z_.]+[ \t]+import\b|"
+    r"async[ \t]+def\b|function[ \t]+[A-Za-z_]|export[ \t]+(?:default|const|function|class)\b|package[ \t]+[A-Za-z_])"
+)
+
+
+def _looks_like_ini_document(text: str) -> bool:
+    """Return True if text has INI `[section]` headers without source-code structure."""
+    if not _INI_SECTION_HEADER_RE.search(text):
+        return False
+    if _SOURCE_CODE_MARKER_RE.search(text):
+        return False
+    return True
+
+
+def _is_benign_ast_expr(node: ast.AST, *, key: str = "", in_collection: bool = False) -> bool:
+    """Validate whether a Python AST expression on a lowercase `=` line is genuine benign code."""
+    if isinstance(node, ast.Constant):
+        if not isinstance(node.value, str):
+            return True
+        sv = node.value.strip()
+        return len(sv) < 8 or _is_placeholder(sv)
+    if isinstance(node, ast.Name):
+        if _is_placeholder(node.id) or _is_benign_bare_code_var(node.id, key=key):
+            return True
+        if in_collection and 1 <= len(node.id) <= 4 and node.id.islower():
+            return True
+        return False
+    if isinstance(node, ast.Attribute):
+        parts: List[str] = []
+        cur: ast.AST = node
+        while isinstance(cur, ast.Attribute):
+            parts.append(cur.attr)
+            cur = cur.value
+        if isinstance(cur, ast.Name):
+            parts.append(cur.id)
+            parts.reverse()
+            if (
+                2 <= len(parts) <= 4
+                and parts[0].lower() in _BENIGN_CODE_ATTR_ROOTS
+                and not any(_segment_looks_like_secret_literal(seg) for seg in parts)
+            ):
+                return True
+            if in_collection and not any(_segment_looks_like_secret_literal(seg) for seg in parts):
+                return True
+        elif isinstance(cur, (ast.Call, ast.Subscript)):
+            return _is_benign_ast_expr(cur, key=key, in_collection=in_collection)
+        return False
+    if isinstance(node, ast.Subscript):
+        return _is_benign_ast_expr(node.value, key=key, in_collection=True)
+    if isinstance(node, ast.Call):
+        if isinstance(node.func, (ast.Name, ast.Attribute)):
+            for arg in node.args:
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                    if scan_secrets(arg.value):
+                        return False
+            return True
+        return False
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return all(_is_benign_ast_expr(el, key=key, in_collection=True) for el in node.elts)
+    if isinstance(node, ast.Dict):
+        for dk, dv in zip(node.keys, node.values):
+            if dk is not None and not _is_benign_ast_expr(dk, key=key, in_collection=True):
+                return False
+            if not _is_benign_ast_expr(dv, key=key, in_collection=True):
+                return False
+        return True
+    if isinstance(node, ast.IfExp):
+        return (
+            _is_benign_ast_expr(node.body, key=key, in_collection=in_collection)
+            and _is_benign_ast_expr(node.orelse, key=key, in_collection=in_collection)
+        )
+    if isinstance(node, ast.BoolOp):
+        return all(_is_benign_ast_expr(v, key=key, in_collection=in_collection) for v in node.values)
+    if isinstance(node, ast.UnaryOp):
+        return _is_benign_ast_expr(node.operand, key=key, in_collection=in_collection)
+    if isinstance(node, ast.Compare):
+        return _is_benign_ast_expr(node.left, key=key, in_collection=in_collection) and all(
+            _is_benign_ast_expr(c, key=key, in_collection=in_collection) for c in node.comparators
+        )
+    if isinstance(node, ast.BinOp):
+        return (
+            _is_benign_ast_expr(node.left, key=key, in_collection=in_collection)
+            and _is_benign_ast_expr(node.right, key=key, in_collection=in_collection)
+        )
+    return False
+
+
+def _is_benign_code_container(val: str, *, key: str = "", assign_op: str = "", config_mode: bool = False) -> bool:
+    """Return True ONLY when a bracketed value `(...)`/`[...]`/`{...}` is genuine code, NEVER an INI password."""
+    if config_mode:
+        return False
+    if key and key.isupper():
+        inner = val[1:-1].strip()
+        return bool(
+            inner
+            and _is_benign_code_lookup(
+                inner, key=key, assign_op=assign_op, full_rest=inner, allow_bare_var=False, allow_dotted_attr=False
+            )
+        )
+    has_spaced_eq = ("=" in assign_op) and ((" " in assign_op) or ("\t" in assign_op))
+    if not has_spaced_eq:
+        return False
+    try:
+        tree = ast.parse(f"_dsuite_v = {val}", mode="exec")
+    except (SyntaxError, ValueError):
+        return False
+    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Assign):
+        return False
+    return _is_benign_ast_expr(tree.body[0].value, key=key, in_collection=False)
+
 
 def _is_benign_code_operand(expr: str, *, key: str = "") -> bool:
     """Return True if a single operand inside a lowercase code expression is a benign code reference."""
@@ -130,18 +246,19 @@ def _is_benign_code_operand(expr: str, *, key: str = "") -> bool:
     return False
 
 
-def _is_benign_multiword_code_expr(val: str, *, key: str = "", assign_op: str = "") -> bool:
-    """Distinguish multi-word INI/dotenv passwords (incl. `+`, `&`, `and`) from genuine source-code expressions.
+def _is_benign_multiword_code_expr(
+    val: str, *, key: str = "", assign_op: str = "", config_mode: bool = False
+) -> bool:
+    """Distinguish multi-word INI/dotenv passwords from genuine source-code expressions.
 
-    - For ALL-CAPS keys (`PASSWORD = ...`, `API_KEY = ...`), NEVER skip due to `+`, `&`, or English
-      conjunctions (`and`, `or`); only skip placeholders, full call/subscript expressions, or env lookups.
-    - For lowercase spaced `=` lines, only skip genuine code expressions (full calls/subscripts,
-      ternaries `x if cond else y`, comparison/arrow/statement syntax, or `lhs or/and rhs` where BOTH
-      operands are recognized benign code references such as `my_var or fallback`).
+    - In `config_mode` (`.ini`/`.cfg`/`.env`/INI `[section]` doc) or for ALL-CAPS keys, NEVER skip
+      due to `+`, `&`, leading `#`, parentheses, or English conjunctions (`and`, `or`); only skip
+      placeholders or explicit env/call lookups.
+    - For lowercase spaced `=` lines in source code, validate via Python `ast.parse` and operand checks.
     """
-    cleaned = _strip_inline_code_comment(val, require_space_before_hash=True)
+    cleaned = _strip_inline_code_comment(val, require_space_before_hash=True, allow_leading_hash=False)
     if not cleaned:
-        return True
+        return False
     if _is_placeholder(cleaned):
         return True
     if _is_benign_code_lookup(
@@ -149,9 +266,8 @@ def _is_benign_multiword_code_expr(val: str, *, key: str = "", assign_op: str = 
     ):
         return True
 
-    # ALL-CAPS INI / .env keys (multi-word passphrases with symbols or prose words):
-    # never exempt due to `+`, `&`, or prose words; only pure env/call/collection expressions pass above.
-    if key and key.isupper():
+    # Config/INI documents and ALL-CAPS keys never exempt multi-word values as code expressions.
+    if config_mode or (key and key.isupper()):
         return False
 
     has_spaced_eq = ("=" in assign_op) and ((" " in assign_op) or ("\t" in assign_op))
@@ -238,12 +354,17 @@ def _is_benign_bare_code_var(ident: str, *, key: str = "") -> bool:
     return False
 
 
-def _strip_inline_code_comment(expr: str, *, require_space_before_hash: bool = True) -> str:
+def _strip_inline_code_comment(
+    expr: str,
+    *,
+    require_space_before_hash: bool = True,
+    allow_leading_hash: bool = True,
+) -> str:
     """Strip trailing inline comments (``# ...`` or `` // ...``) outside quotes and trailing ``;,``.
 
-    Requires preceding whitespace (or index 0) before ``#`` by default (YAML 1.2 §6.6 / PEP 8 /
-    INI rules) so unquoted secrets containing embedded ``#`` (without leading whitespace) are
-    never truncated into benign bare variable names.
+    Requires preceding whitespace before ``#`` by default (YAML 1.2 §6.6 / PEP 8 / INI rules)
+    and only treats a leading ``#`` at index 0 as a comment when followed by whitespace or EOL
+    (so leading-hash INI passphrases are never mistaken for comments).
     """
     in_single = False
     in_double = False
@@ -263,9 +384,14 @@ def _strip_inline_code_comment(expr: str, *, require_space_before_hash: bool = T
             in_double = not in_double
             continue
         if not in_single and not in_double:
-            if ch == "#" and (not require_space_before_hash or idx == 0 or expr[idx - 1].isspace()):
-                out_end = idx
-                break
+            if ch == "#":
+                if idx == 0:
+                    if allow_leading_hash and (len(expr) == 1 or expr[1].isspace()):
+                        out_end = idx
+                        break
+                elif not require_space_before_hash or expr[idx - 1].isspace():
+                    out_end = idx
+                    break
             if ch == "/" and idx + 1 < len(expr) and expr[idx + 1] == "/" and (idx == 0 or expr[idx - 1].isspace()):
                 out_end = idx
                 break
@@ -710,10 +836,22 @@ def _overlaps(span: Tuple[int, int], existing: Sequence[Tuple[int, int]]) -> boo
     return False
 
 
-def scan_secrets(text: str) -> List[SecretFinding]:
-    """Scan text for PEM private keys, API keys, OAuth/JWT/Bearer tokens, and inline/.env/JSON/YAML secrets."""
+# Strict INI line regex (supports both `=` and `:` per Python configparser, including leading `#`/brackets)
+_INI_STRICT_LINE_RE = re.compile(
+    rf"(?im)^[ \t]*({_SECRET_KEY_FRAGMENT})([ \t]*[=:][ \t]*)([^\s\r\n][^\r\n]*?)[ \t]*$"
+)
+
+
+def scan_secrets(text: str, *, file_ext: Optional[str] = None) -> List[SecretFinding]:
+    """Scan text for PEM private keys, API keys, OAuth/JWT/Bearer tokens, and inline/.env/INI/JSON/YAML secrets."""
     if not text:
         return []
+
+    norm_ext = (file_ext or "").strip().lower()
+    is_ini_doc = (norm_ext in _INI_FILE_EXTS) or (
+        norm_ext not in _SOURCE_CODE_EXTS and _looks_like_ini_document(text)
+    )
+    config_mode = (norm_ext in _CONFIG_FILE_EXTS) or is_ini_doc
 
     findings: List[SecretFinding] = []
     occupied: List[Tuple[int, int]] = []
@@ -774,7 +912,32 @@ def scan_secrets(text: str) -> List[SecretFinding]:
     # 4a. Unquoted INI / `.env` line-level values (catches multi-word passphrases containing
     #     symbols like `+`/`&`/`#tag` or English conjunctions like `and`/`or`, leading `#`/bracket/
     #     partial-quote INI values, and single-token INI secrets containing `,` or `;`, while
-    #     skipping genuine source-code expressions and balanced code literals)
+    #     validating code containers and expressions via AST + config-context awareness)
+    if is_ini_doc:
+        for match in _INI_STRICT_LINE_RE.finditer(text):
+            val_span = match.span(3)
+            if _overlaps(val_span, occupied):
+                continue
+            key = match.group(1)
+            assign_op = match.group(2)
+            val = match.group(3).strip()
+            if len(val) < 8:
+                continue
+            if _is_placeholder(val) or _is_benign_code_lookup(
+                val, key=key, assign_op=assign_op, full_rest=val, allow_bare_var=False, allow_dotted_attr=False, is_yaml=True
+            ):
+                continue
+            occupied.append(val_span)
+            findings.append(
+                SecretFinding(
+                    kind="env_secret_assignment",
+                    line=_line_number(text, match.start(1)),
+                    start=val_span[0],
+                    end=val_span[1],
+                    preview=f"{key}={_mask_preview(val)}",
+                )
+            )
+
     for match in _ENV_ASSIGNMENT_INI_LINE_RE.finditer(text):
         val_span = match.span(3)
         if _overlaps(val_span, occupied):
@@ -784,8 +947,8 @@ def scan_secrets(text: str) -> List[SecretFinding]:
         val = match.group(3).strip()
         if len(val) < 8:
             continue
-        # Skip pure comment `# comment` (note `#secret42` with no space after `#` is an INI value!)
-        if val.startswith("#") and (len(val) == 1 or val[1].isspace()):
+        # Skip pure comment `# comment` ONLY outside config_mode (note `#secret42` with no space is an INI value!)
+        if not config_mode and val.startswith("#") and (len(val) == 1 or val[1].isspace()):
             continue
         # Skip balanced quoted string literals (Step 3 handles >= 8 quoted strings; < 8 are benign)
         if len(val) >= 2 and val[0] in ("'", '"') and val[-1] == val[0]:
@@ -793,23 +956,20 @@ def scan_secrets(text: str) -> List[SecretFinding]:
             inner = val[1:-1].replace("\\" + q, "")
             if q not in inner:
                 continue
-        # Skip balanced code containers (`(...)`, `[...]`, `{...}`) on non-ALLCAPS code lines
-        # or env-lookup expressions; never skip unbalanced INI values like `(abc) secret phrase`.
+        # Validate balanced code containers (`(...)`, `[...]`, `{...}`) via Python AST + config_mode
+        # so non-code INI values like `(abc secret phrase)` or `(supersecretword)` are NEVER skipped!
         if len(val) >= 2 and (
             (val[0] == "(" and val[-1] == ")")
             or (val[0] == "[" and val[-1] == "]")
             or (val[0] == "{" and val[-1] == "}")
         ):
-            if not (key and key.isupper()):
+            if _is_benign_code_container(val, key=key, assign_op=assign_op, config_mode=config_mode):
                 continue
-            if _is_benign_code_lookup(
-                val[1:-1].strip(), key=key, assign_op=assign_op, full_rest=val[1:-1].strip(),
-                allow_bare_var=False, allow_dotted_attr=False,
+        # Skip lowercase code string concatenation like `token = "Bearer " + tok` (AST-verified)
+        if not config_mode and val[0] in ("'", '"') and not (key and key.isupper()):
+            if (" + " in val or " % " in val or ".format(" in val) and _is_benign_code_container(
+                f"({val})", key=key, assign_op=assign_op, config_mode=False
             ):
-                continue
-        # Skip lowercase code string concatenation like `token = "Bearer " + tok`
-        if val[0] in ("'", '"') and not (key and key.isupper()):
-            if " + " in val or " % " in val or ".format(" in val:
                 continue
         is_multiword = (" " in val) or ("\t" in val)
         if not is_multiword:
@@ -822,10 +982,10 @@ def scan_secrets(text: str) -> List[SecretFinding]:
             ):
                 continue
             if _is_placeholder(val) or _is_benign_code_lookup(
-                val, key=key, assign_op=assign_op, full_rest=val, allow_dotted_attr=True
+                val, key=key, assign_op=assign_op, full_rest=val, allow_dotted_attr=not config_mode
             ):
                 continue
-        elif _is_benign_multiword_code_expr(val, key=key, assign_op=assign_op):
+        elif _is_benign_multiword_code_expr(val, key=key, assign_op=assign_op, config_mode=config_mode):
             continue
         occupied.append(val_span)
         findings.append(
@@ -1448,7 +1608,7 @@ def collect_verified_read_path_files(
         if text is None:
             return  # unscanned binary file: excluded from staged read scope
         if scan_content:
-            findings = scan_secrets(text)
+            findings = scan_secrets(text, file_ext=resolved_file.suffix.lower())
             if findings:
                 details = "; ".join(
                     f"{f.kind} (line {f.line}: {f.preview})" for f in findings[:6]

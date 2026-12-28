@@ -2285,6 +2285,93 @@ class TestPreReleaseHardeningE2E(unittest.TestCase):
             rs_err = json.loads((err_dir / "run_state.json").read_text(encoding="utf-8"))
             self.assertEqual(rs_err["status"], "gate_approved")
 
+            # 1e. Concurrent Attempt B completing while stale Attempt A is paused in write_report_html:
+            #     Stale Attempt A MUST clean ONLY its own private staging files and NEVER delete B's
+            #     published pipeline_report.md, report.html, or stage2_fmea/! Plus tampering nested
+            #     pipeline_summary.stage2_fmea.gate_note MUST be rejected on resume.
+            ab_dir = root / "ab_concurrent_publish"
+            premortem_to_fmea(
+                plan_text="AB concurrent publish isolation",
+                out_dir=ab_dir,
+                providers=["claude", "codex"],
+                gate=True,
+                providers_override=race_provs,
+            )
+            _approve_gate_r6(
+                ab_dir,
+                "stage1_to_stage2",
+                decided_by="op-a",
+                note="Approval A",
+                overrides={"providers": ["claude", "codex", "cursor"]},
+            )
+            ab_triggered = {"done": False}
+            ab_b_res: Dict[str, Any] = {}
+
+            def _ab_concurrent_html(*a, **kw):
+                out_p = orig_write_html(*a, **kw)
+                if not ab_triggered["done"]:
+                    ab_triggered["done"] = True
+
+                    def _bg_complete_b():
+                        _approve_gate_r6(
+                            ab_dir,
+                            "stage1_to_stage2",
+                            decided_by="op-b",
+                            note="Approval B",
+                            overrides={"providers": ["codex"]},
+                        )
+                        ab_b_res["res"] = premortem_to_fmea(out_dir=ab_dir, resume=True, providers_override=race_provs)
+
+                    th = threading.Thread(target=_bg_complete_b)
+                    th.start()
+                    th.join()
+                return out_p
+
+            with _mock_r7.patch.object(_pipe_mod_r7, "write_report_html", side_effect=_ab_concurrent_html):
+                with self.assertRaises(HarnessError):
+                    premortem_to_fmea(out_dir=ab_dir, resume=True, providers_override=race_provs)
+            self.assertEqual(ab_b_res["res"]["status"], "completed")
+            self.assertEqual(ab_b_res["res"]["stage2_fmea"]["providers"], ["codex"])
+            self.assertTrue((ab_dir / "pipeline_report.md").is_file())
+            self.assertTrue((ab_dir / "report.html").is_file())
+            self.assertTrue((ab_dir / "pipeline_summary.json").is_file())
+            self.assertEqual(list(ab_dir.glob(".stage2_*")), [])
+            resumed_ab = premortem_to_fmea(out_dir=ab_dir, resume=True, providers_override=race_provs)
+            self.assertTrue(resumed_ab.get("resumed_idempotent"))
+            self.assertEqual(resumed_ab["stage2_fmea"]["providers"], ["codex"])
+
+            # Tampering nested pipeline_summary.stage2_fmea.gate_note MUST fail closed!
+            ab_sum_p = ab_dir / "pipeline_summary.json"
+            ab_sum_d = json.loads(ab_sum_p.read_text(encoding="utf-8"))
+            ab_sum_d["stage2_fmea"]["gate_note"] = "fake_nested_note"
+            ab_sum_p.write_text(json.dumps(ab_sum_d), encoding="utf-8")
+            with self.assertRaises(HarnessError):
+                premortem_to_fmea(out_dir=ab_dir, resume=True, providers_override=race_provs)
+
+            # 1f. delphi-to-dialectic context note rollback on OSError & idempotent replacement on re-approval!
+            from dsuite.core.schemas import load_builtin_schema as _load_bs_r8
+            from dsuite.providers.mock import synthesize_schema_payload as _synth_r8
+            d_src_r8 = root / "delphi_ctx_src"
+            d_src_r8.mkdir()
+            (d_src_r8 / "consensus_verdict.json").write_text(
+                json.dumps(_synth_r8(_load_bs_r8("delphi_verdict_schema.json")[1])),
+                encoding="utf-8",
+            )
+            d_out_r8 = root / "delphi_ctx_out"
+            delphi_to_dialectic(d_src_r8, out_dir=d_out_r8, gate=True)
+            _approve_gate_r6(d_out_r8, "stage1_to_stage2", decided_by="op-a", note="Delphi Note A")
+            with _mock_r7.patch.object(_pipe_mod_r7, "update_run_state_status", side_effect=_fail_completed_state):
+                with self.assertRaises(OSError):
+                    delphi_to_dialectic(out_dir=d_out_r8, resume=True)
+            self.assertNotIn("Delphi Note A", (d_out_r8 / "delphi_context.md").read_text(encoding="utf-8"))
+            delphi_to_dialectic(out_dir=d_out_r8, resume=True)
+            self.assertIn("Delphi Note A", (d_out_r8 / "delphi_context.md").read_text(encoding="utf-8"))
+            _approve_gate_r6(d_out_r8, "stage1_to_stage2", decided_by="op-b", note="Delphi Note B")
+            delphi_to_dialectic(out_dir=d_out_r8, resume=True)
+            ctx_r8_b = (d_out_r8 / "delphi_context.md").read_text(encoding="utf-8")
+            self.assertIn("Delphi Note B", ctx_r8_b)
+            self.assertNotIn("Delphi Note A", ctx_r8_b)
+
             # 2. Multi-dimension RCF accumulation: cost extracted across ALL 4 records even when record D also has duration!
             md_ledger = root / "multidim_aar.jsonl"
             append_aar_record({"topic": "A", "planned_cost": 100.0, "actual_cost": 100.0}, ledger_path=md_ledger)
@@ -2321,6 +2408,8 @@ class TestPreReleaseHardeningE2E(unittest.TestCase):
             fake_posix_apos = "/" + "Users" + "/O'Connor/Documents/robin.smith/work.txt."
             fake_win_paren = "C:\\" + "Users\\" + "Jane (Admin)\\Documents\\secret.txt."
             fake_win_title = "C:\\" + "Users\\" + "Dr. Smith\\Documents\\robin.smith\\work.txt."
+            fake_win_title_leaf = "C:\\" + "Users\\" + "Dr. Smith"
+            fake_win_ko_dot = "C:\\" + "Users\\" + "홍.길동\\Documents\\robin.smith\\work.txt."
             fake_win_jr = "C:\\" + "Users\\" + "Smith, Jr.\\Documents\\work.txt."
             fake_win_trail_apos = "C:\\" + "Users\\" + "James'\\Documents\\work.txt."
             fake_win_nested_apos = "C:\\" + "Users\\" + "Robin (O'Connor)\\Documents\\file (1).txt."
@@ -2335,6 +2424,8 @@ class TestPreReleaseHardeningE2E(unittest.TestCase):
                         "posixApos": f"File: {fake_posix_apos}",
                         "winParen": f"File: {fake_win_paren}",
                         "winTitle": f"File: {fake_win_title}",
+                        "winTitleLeaf": fake_win_title_leaf,
+                        "winKoDot": fake_win_ko_dot,
                         "winJr": f"File: {fake_win_jr}",
                         "winTrailApos": f"File: {fake_win_trail_apos}",
                         "winNestedApos": f"File: {fake_win_nested_apos}",
@@ -2395,6 +2486,8 @@ class TestPreReleaseHardeningE2E(unittest.TestCase):
                 "Connor",
                 "Admin",
                 "Dr. Smith",
+                "홍.길동",
+                "길동",
                 "Jr.",
                 "James'",
                 "file (1).txt",
@@ -2435,6 +2528,9 @@ class TestPreReleaseHardeningE2E(unittest.TestCase):
                 ("오류율 > 1e3.", "오류율 > 1e6."),
                 ("Failure probability > 0.5%.", "Failure probability > 0.5."),
                 ("Failure probability > 0.5%", "Failure probability > 0.5‰"),
+                ("Rate > 0.5% / yr", "Rate > 0.5% / day"),
+                ("Cost > $100/day", "Cost > $100/yr"),
+                ("Cost ($) > 100", "Cost (€) > 100"),
             )):
                 bad_eval = MockProvider(
                     name="codex",

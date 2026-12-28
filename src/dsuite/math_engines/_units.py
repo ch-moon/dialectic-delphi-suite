@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation
 import re
-from typing import List, Tuple, Union
+from typing import List, Optional, Tuple, Union
 
 UNICODE_OP_AND_UNIT_TRANSLATION = str.maketrans({
     "≤": "<=",
@@ -42,54 +42,93 @@ SIGNED_NUM_RE = re.compile(rf"(?<![A-Za-z0-9_.])[+\-]?{NUM_CORE_PATTERN}{_NUM_EN
 # Also capture multi-dot version tuples (e.g. "1.2.3" != "1.2.4") in document order
 _VERSION_TUPLE_RE = re.compile(r"(?<![A-Za-z0-9_.])\d+(?:\.\d+){2,}(?![0-9]|\.\d)")
 
-# Comprehensive SI / IEC prefix + base / derived / compound / ratio unit grammar
+# Comprehensive SI / IEC prefix + base / derived / time / compound / ratio / currency unit grammar
 _SI_PREFIX_PAT = r"(?:da|Ki|Mi|Gi|Ti|Pi|Ei|[QRYZEPTGMkhdcmμnpfazryq])"
 _UNIT_BASE_PAT = (
     r"(?:percent|pct|Wh|VA|var|Ah|Hz|Pa|Wb|Bq|Gy|Sv|kat|mol|cd|lm|lx|rad|sr|bar|bps|Bps|bit|byte|"
-    r"eV|cal|dBm|dBW|dB|ppm|ppb|ppt|bp|rpm|min|hr|Ω|W|V|A|F|H|S|T|N|J|C|K|L|l|g|m|s|B|b|h)"
+    r"eV|cal|dBm|dBW|dB|ppm|ppb|ppt|bp|rpm|secs|sec|mins|min|hrs|hr|days|day|weeks|week|wk|wks|"
+    r"months|month|mo|years|year|yrs|yr|USD|EUR|GBP|JPY|KRW|CNY|CHF|CAD|AUD|"
+    r"Ω|W|V|A|F|H|S|T|N|J|C|K|L|l|g|m|s|B|b|h)"
 )
-_UNIT_DENOM_PAT = rf"(?:/(?:{_SI_PREFIX_PAT}?{_UNIT_BASE_PAT}|min|hr|day|yr|h|s|m|L|g|mol))"
+_DENOM_ATOM_PAT = (
+    rf"(?:{_SI_PREFIX_PAT}?{_UNIT_BASE_PAT}|"
+    r"second|seconds|minute|minutes|hour|hours|req|reqs|request|requests|op|ops|tx|user|users|node|nodes|core|cores)"
+)
+_UNIT_DENOM_PAT = rf"(?:/{_DENOM_ATOM_PAT})"
+_UNIT_DENOM_SPACED_PAT = rf"(?:(?:[ \t]*/[ \t]*|[ \t]+per[ \t]+){_DENOM_ATOM_PAT})(?![A-Za-zΩμ])"
+_UNIT_DENOM_TIGHT_PAT = r"(?:/[A-Za-zΩμ]+)(?![A-Za-zΩμ])"
+_UNIT_DENOM_ANY_PAT = rf"(?:{_UNIT_DENOM_SPACED_PAT}|{_UNIT_DENOM_TIGHT_PAT})"
 
-# Full SI/IEC/ratio/currency unit grammar (used when immediately following a numeric quantity)
+# Full SI/IEC/ratio/currency unit grammar (after canonicalizing `/` spacing)
 _SI_UNIT_FULL_RE = re.compile(
-    rf"^(?:(?:°[CF]|%(?:pt|p)?|‰|‱|[$€£¥₩]|{_SI_PREFIX_PAT}?{_UNIT_BASE_PAT}){_UNIT_DENOM_PAT}?)$"
+    rf"^(?:(?:°[CF]|%(?:pt|p)?|‰|‱|[$€£¥₩]|{_SI_PREFIX_PAT}?{_UNIT_BASE_PAT}){_UNIT_DENOM_PAT}?|{_UNIT_DENOM_PAT})$"
 )
 
-# Standalone multi-char unambiguous SI/IEC/ratio symbols (used when NOT preceded by a number;
+# Standalone unambiguous SI/IEC/ratio/currency symbols (used when NOT attached to a number;
 # excludes ambiguous lowercase English words like "as", "am", "at", "in", "is", "pm", "da", "cd").
 _STANDALONE_UNIT_BASE_UPPER = (
     r"(?:Wh|VA|Ah|Hz|Pa|Wb|Bq|Gy|Sv|Ω|W|V|A|F|H|S|T|N|J|C|K|L|B)"
 )
 _STANDALONE_SI_UNIT_RE = re.compile(
     rf"(?<![A-Za-zΩμ])("
-    rf"(?:°[CF]|%(?:pt|p)?|‰|‱){_UNIT_DENOM_PAT}?"
+    rf"(?:°[CF]|%(?:pt|p)?|‰|‱|[$€£¥₩])(?:{_UNIT_DENOM_ANY_PAT})?"
     rf"|dBm|dBW"
-    rf"|{_SI_PREFIX_PAT}{_STANDALONE_UNIT_BASE_UPPER}{_UNIT_DENOM_PAT}?"
-    rf"|(?:Ki|Mi|Gi|Ti|Pi|Ei|[YZEPTGMkmnμpf])(?:bps|Bps|bit|byte|bar|cal|mol|rad|eV|b|s|m|g|l){_UNIT_DENOM_PAT}?"
+    rf"|{_SI_PREFIX_PAT}{_STANDALONE_UNIT_BASE_UPPER}(?:{_UNIT_DENOM_ANY_PAT})?"
+    rf"|(?:Ki|Mi|Gi|Ti|Pi|Ei|[YZEPTGMkmnμpf])(?:bps|Bps|bit|byte|bar|cal|mol|rad|eV|b|s|m|g|l)(?:{_UNIT_DENOM_ANY_PAT})?"
     rf")(?![A-Za-zΩμ])"
 )
 
-# Quantity + attached/spaced unit symbol (incl. %, %p, %/yr, ‰, ‱, trailing currency;
-# stops BEFORE Korean postpositions or punctuation!). `_NUM_END_GUARD` prevents `1e3.` backtracking.
+# Parenthesized unit annotations preceded by whitespace (e.g. `Cost ($) > 100`, `Cost ($/day) > 100`,
+# `Latency (ms) > 100`, `Latency (s) > 100`, `Cost (USD / yr) > 100`; ignores plural `error(s)`!)
+_PAREN_UNIT_ATOM = (
+    rf"(?:°[CF]|%(?:pt|p)?|‰|‱|[$€£¥₩]|USD|EUR|GBP|JPY|KRW|CNY|CHF|CAD|AUD|"
+    rf"ms|sec|secs|min|mins|hr|hrs|day|days|wk|mo|yr|yrs|s|h|{_SI_PREFIX_PAT}?{_UNIT_BASE_PAT})"
+)
+_PAREN_UNIT_RE = re.compile(
+    rf"(?<=\s)\([ \t]*({_PAREN_UNIT_ATOM}(?:{_UNIT_DENOM_ANY_PAT})?)[ \t]*\)"
+)
+
+# Unified prefix currency + signed quantity + optional scale + optional spaced/tight `/denom` or `per denom`
+# (handles `-$100`, `$-100`, `$100/day`, `$100 / yr`, `$100 per day`, `$10M/yr`, `€100`)
+_PREFIX_CURRENCY_NUM_RE = re.compile(
+    rf"(?<![A-Za-z0-9_.])([+\-]?)[ \t]*([$€£¥₩])[ \t]*([+\-]?{NUM_CORE_PATTERN}){_NUM_END_GUARD}"
+    rf"(?:[ \t]*([kKmMbBtT])(?![A-Za-zΩμ]))?"
+    rf"({_UNIT_DENOM_ANY_PAT})?"
+)
+
+# Unified quantity + attached/spaced unit symbol + optional spaced/tight `/denom` or `per denom`
+# (handles `0.5%.`, `0.5% / yr`, `0.5% / day`, `0.5%p`, `100 MB / s`, `1 MΩ로`, `100€`)
 _QTY_UNIT_RE = re.compile(
     rf"(?<![A-Za-z0-9_.])([+\-]?{NUM_CORE_PATTERN}){_NUM_END_GUARD}[ \t]*"
-    r"((?:°[CF]|%(?:pt|p)?|‰|‱|[$€£¥₩]|[A-Za-zΩμ][A-Za-zΩμ]*)(?:/[A-Za-zΩμ]+)?)"
+    rf"((?:°[CF]|%(?:pt|p)?|‰|‱|[$€£¥₩]|[A-Za-zΩμ][A-Za-zΩμ]*)(?:{_UNIT_DENOM_ANY_PAT})?)"
     r"(?![A-Za-zΩμ])"
 )
 
+# Unitless numeric rate (`100 / day`, `100/s`, `100 per yr`)
+_QTY_RATE_ONLY_RE = re.compile(
+    rf"(?<![A-Za-z0-9_.])([+\-]?{NUM_CORE_PATTERN}){_NUM_END_GUARD}"
+    rf"({_UNIT_DENOM_SPACED_PAT})"
+)
+
 _NON_UNIT_WORDS_AFTER_NUM = frozenset({
-    "a", "an", "and", "any", "all", "are", "as", "at", "avg", "be", "by", "day", "days",
-    "do", "for", "from", "go", "has", "had", "have", "hrs", "if", "in", "is", "it", "item",
-    "items", "max", "min", "mode", "modes", "more", "new", "no", "not", "of", "old", "on",
-    "one", "or", "out", "per", "run", "runs", "sec", "secs", "set", "so", "step", "steps",
+    "a", "an", "and", "any", "all", "are", "as", "at", "avg", "be", "by",
+    "do", "for", "from", "go", "has", "had", "have", "if", "in", "is", "it", "item",
+    "items", "max", "mode", "modes", "more", "new", "no", "not", "of", "old", "on",
+    "one", "or", "out", "per", "run", "runs", "set", "so", "step", "steps",
     "ten", "the", "time", "times", "to", "try", "two", "up", "use", "user", "users", "via",
-    "was", "way", "ways", "we", "week", "weeks", "with", "year", "years",
+    "was", "way", "ways", "we", "with",
 })
 
-# Prefix currency with optional leading sign before OR after currency symbol (`-$100`, `$-100`, `$100`, `-€50`)
-_PREFIX_CURRENCY_NUM_RE = re.compile(
-    rf"(?<![A-Za-z0-9_.])([+\-]?)[ \t]*([$€£¥₩])[ \t]*([+\-]?{NUM_CORE_PATTERN}){_NUM_END_GUARD}"
-)
+_UNIT_SLASH_SPACE_RE = re.compile(r"[ \t]*/[ \t]*")
+_UNIT_PER_RE = re.compile(r"[ \t]+per[ \t]+", re.IGNORECASE)
+
+
+def _canonicalize_unit_token(raw_unit: str) -> str:
+    """Normalize slash / `per` spacing inside compound units (`% / yr` -> `%/yr`, `$ per day` -> `$/day`)."""
+    u = raw_unit.strip()
+    u = _UNIT_PER_RE.sub("/", u)
+    u = _UNIT_SLASH_SPACE_RE.sub("/", u)
+    return u
 
 _STANDALONE_BANG_RE = re.compile(r"!(?!=)")
 _NON_DECIMAL_DOT_RE = re.compile(r"\.(?!\d)")
@@ -172,54 +211,88 @@ def extract_canonical_numbers(text: str) -> List[Union[Decimal, str]]:
 def _is_case_sensitive_unit_after_num(token: str) -> bool:
     if not token:
         return False
-    if token in ("%", "%p", "%pt", "‰", "‱", "$", "€", "£", "¥", "₩"):
-        return True
-    low = token.lower()
-    if low in _NON_UNIT_WORDS_AFTER_NUM and not any(ch in token for ch in ("Ω", "μ", "°", "/")):
+    canon = _canonicalize_unit_token(token)
+    if not canon:
         return False
-    if _SI_UNIT_FULL_RE.fullmatch(token):
+    if canon in ("%", "%p", "%pt", "‰", "‱", "$", "€", "£", "¥", "₩"):
         return True
-    if any(ch in token for ch in ("Ω", "μ", "°", "/", "%", "‰", "‱", "$", "€", "£", "¥", "₩")):
+    low = canon.lower()
+    if low in _NON_UNIT_WORDS_AFTER_NUM and not any(ch in canon for ch in ("Ω", "μ", "°", "/")):
+        return False
+    if _SI_UNIT_FULL_RE.fullmatch(canon):
+        return True
+    if any(ch in canon for ch in ("Ω", "μ", "°", "/", "%", "‰", "‱", "$", "€", "£", "¥", "₩")):
+        # If `/` is present with a non-unit prose word numerator (e.g. "run/day"), verify numerator isn't a stopword
+        if "/" in canon:
+            num_part = canon.split("/", 1)[0]
+            if num_part and num_part.lower() in _NON_UNIT_WORDS_AFTER_NUM:
+                return False
         return True
     # Preserve arbitrary short unit symbols after numbers (e.g. mixed-case like mFoo/dBm,
     # all-uppercase 1-4 chars, or SI-prefix + short stem <= 5 chars not in common English words)
-    if len(token) <= 6 and any(c.isupper() for c in token[1:]):
+    if len(canon) <= 6 and any(c.isupper() for c in canon[1:]):
         return True
-    if 1 <= len(token) <= 4 and token.isupper():
+    if 1 <= len(canon) <= 4 and canon.isupper():
         return True
-    if 2 <= len(token) <= 5 and token[0] in "QRYZEPTGMkhdcmμnpfazryq" and token[1:].islower():
+    if 2 <= len(canon) <= 5 and canon[0] in "QRYZEPTGMkhdcmμnpfazryq" and canon[1:].islower():
         if low not in _NON_UNIT_WORDS_AFTER_NUM:
             return True
     return False
 
 
+def _build_prefix_currency_unit(sym: str, scale: Optional[str], denom: Optional[str]) -> str:
+    raw = sym + (scale or "") + (denom or "")
+    return _canonicalize_unit_token(raw)
+
+
 def extract_case_sensitive_units(text: str) -> List[str]:
-    """Extract ordered case-sensitive unit symbols from text (quantity-attached & standalone)."""
+    """Extract ordered canonicalized case-sensitive unit symbols from text (quantity-attached, parenthesized, & standalone)."""
     translated = translate_math_unicode(text)
     found: List[Tuple[int, str]] = []
     occupied: List[Tuple[int, int]] = []
 
+    def _overlaps(span: Tuple[int, int]) -> bool:
+        return any(span[0] < oe and span[1] > os for os, oe in occupied)
+
     for m in _PREFIX_CURRENCY_NUM_RE.finditer(translated):
-        span = m.span(2)
-        if any(span[0] < oe and span[1] > os for os, oe in occupied):
+        span = m.span()
+        if _overlaps(span):
             continue
         occupied.append(span)
-        found.append((span[0], m.group(2)))
+        unit = _build_prefix_currency_unit(m.group(2), m.group(4), m.group(5))
+        found.append((m.start(2), unit))
 
     for m in _QTY_UNIT_RE.finditer(translated):
-        unit = m.group(2)
-        if _is_case_sensitive_unit_after_num(unit):
+        raw_unit = m.group(2)
+        if _is_case_sensitive_unit_after_num(raw_unit):
             span = m.span(2)
-            if any(span[0] < oe and span[1] > os for os, oe in occupied):
+            if _overlaps(span):
                 continue
             occupied.append(span)
-            found.append((span[0], unit))
+            found.append((span[0], _canonicalize_unit_token(raw_unit)))
+
+    for m in _QTY_RATE_ONLY_RE.finditer(translated):
+        span = m.span(2)
+        if _overlaps(span):
+            continue
+        occupied.append(span)
+        found.append((span[0], _canonicalize_unit_token(m.group(2))))
+
+    for m in _PAREN_UNIT_RE.finditer(translated):
+        span = m.span(1)
+        if _overlaps(span):
+            continue
+        unit = _canonicalize_unit_token(m.group(1))
+        if unit.lower() in _NON_UNIT_WORDS_AFTER_NUM and unit.islower():
+            continue
+        occupied.append(span)
+        found.append((span[0], unit))
 
     for m in _STANDALONE_SI_UNIT_RE.finditer(translated):
         span = m.span(1)
-        if any(span[0] < oe and span[1] > os for os, oe in occupied):
+        if _overlaps(span):
             continue
-        unit = m.group(1)
+        unit = _canonicalize_unit_token(m.group(1))
         if unit.lower() in _NON_UNIT_WORDS_AFTER_NUM and unit.islower():
             continue
         occupied.append(span)
@@ -256,29 +329,46 @@ def normalize_math_text(text: str) -> str:
         unit_tokens.append(unit)
         return f" \x00u{idx}\x00 "
 
-    # 0. Stash signed prefix currency + quantity FIRST (`-$100` != `$100` != `€100` != `-100`)
+    # 0. Stash signed prefix currency + quantity + optional `/denom` FIRST
+    #    (`-$100` != `$100` != `$100/day` != `$100/yr` != `€100` != `-100`)
     def _repl_prefix_currency(m: re.Match[str]) -> str:
         raw_num = _combine_currency_sign_and_num(m.group(1), m.group(3))
-        return _stash_unit(m.group(2)) + _stash_num(raw_num)
+        unit = _build_prefix_currency_unit(m.group(2), m.group(4), m.group(5))
+        return _stash_unit(unit) + _stash_num(raw_num)
 
     protected = _PREFIX_CURRENCY_NUM_RE.sub(_repl_prefix_currency, translated)
 
-    # 1. Stash quantity + case-sensitive unit pairs NEXT (before lowercasing or punctuation strip)
+    # 1. Stash quantity + case-sensitive unit pairs (incl. spaced `/ yr`, `per day`) NEXT
     def _repl_qty_unit(m: re.Match[str]) -> str:
         raw_num = m.group(1)
-        unit = m.group(2)
-        if _is_case_sensitive_unit_after_num(unit):
-            return _stash_num(raw_num) + _stash_unit(unit)
-        return _stash_num(raw_num) + " " + unit
+        raw_unit = m.group(2)
+        if _is_case_sensitive_unit_after_num(raw_unit):
+            return _stash_num(raw_num) + _stash_unit(_canonicalize_unit_token(raw_unit))
+        return _stash_num(raw_num) + " " + raw_unit
 
     protected = _QTY_UNIT_RE.sub(_repl_qty_unit, protected)
+
+    # 1b. Stash unitless numeric rates (`100 / day` != `100 / yr`)
+    protected = _QTY_RATE_ONLY_RE.sub(
+        lambda m: _stash_num(m.group(1)) + _stash_unit(_canonicalize_unit_token(m.group(2))),
+        protected,
+    )
 
     # 2. Stash remaining standalone numbers (including leading-dot `.5`, signed `-10`, `1e3`)
     protected = SIGNED_NUM_RE.sub(lambda m: _stash_num(m.group(0)), protected)
 
-    # 3. Stash remaining standalone unambiguous SI unit symbols (e.g. `MΩ로`, `MWh로`, `MW`, `mW`)
+    # 3a. Stash parenthesized unit annotations (`Cost ($) > 100`, `Latency (ms) > 100`)
+    def _repl_paren_unit(m: re.Match[str]) -> str:
+        unit = _canonicalize_unit_token(m.group(1))
+        if unit.lower() in _NON_UNIT_WORDS_AFTER_NUM and unit.islower():
+            return m.group(0)
+        return "(" + _stash_unit(unit) + ")"
+
+    protected = _PAREN_UNIT_RE.sub(_repl_paren_unit, protected)
+
+    # 3b. Stash remaining standalone unambiguous SI/ratio/currency symbols (`MΩ로`, `MWh로`, `$`, `%`)
     def _repl_standalone_unit(m: re.Match[str]) -> str:
-        unit = m.group(1)
+        unit = _canonicalize_unit_token(m.group(1))
         if unit.lower() in _NON_UNIT_WORDS_AFTER_NUM and unit.islower():
             return unit
         return _stash_unit(unit)

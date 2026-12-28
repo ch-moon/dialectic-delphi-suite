@@ -23,6 +23,7 @@ Hardened guarantees:
 from __future__ import annotations
 
 import json
+import re
 import time
 import uuid
 from pathlib import Path
@@ -55,6 +56,75 @@ from dsuite.core.schemas import load_builtin_schema, validate_payload
 from dsuite.math_engines.fmea import fmea_action_priority
 from dsuite.methods.quant_runners import run_fmea, run_premortem
 from dsuite.providers.base import ProviderAdapter
+
+
+_OPERATOR_NOTE_HEADING = "## Operator Gate Approval Note"
+_OPERATOR_NOTE_SECTION_RE = re.compile(r"\n*## Operator Gate Approval Note[ \t]*\r?\n[\s\S]*$")
+
+
+def _upsert_operator_gate_note_section(context_text: str, gate_note: Optional[str]) -> str:
+    """Replace or remove the trailing Operator Gate Approval Note section idempotently."""
+    base = _OPERATOR_NOTE_SECTION_RE.sub("", context_text).rstrip()
+    note_s = "" if gate_note is None else str(gate_note).strip()
+    if note_s:
+        return f"{base}\n\n{_OPERATOR_NOTE_HEADING}\n\n{note_s}\n"
+    return f"{base}\n"
+
+
+def _extract_operator_gate_note_section(context_text: str) -> str:
+    m = _OPERATOR_NOTE_SECTION_RE.search(context_text)
+    if not m:
+        return ""
+    body = m.group(0)
+    idx = body.find(_OPERATOR_NOTE_HEADING)
+    if idx == -1:
+        return ""
+    return body[idx + len(_OPERATOR_NOTE_HEADING) :].strip()
+
+
+def _rewrite_stage_paths(obj: Any, stage_dir: Path, target_dir: Path) -> Any:
+    """Rewrite attempt-private staging directory prefixes back to canonical target_dir paths."""
+    src_str = str(stage_dir)
+    dst_str = str(target_dir)
+    src_posix = stage_dir.as_posix()
+    dst_posix = target_dir.as_posix()
+
+    def _walk(val: Any) -> Any:
+        if isinstance(val, str):
+            if src_str in val:
+                return val.replace(src_str, dst_str)
+            if src_posix in val:
+                return val.replace(src_posix, dst_posix)
+            return val
+        if isinstance(val, list):
+            return [_walk(x) for x in val]
+        if isinstance(val, dict):
+            return {k: _walk(v) for k, v in val.items()}
+        return val
+
+    return _walk(obj)
+
+
+def _rmtree_quiet(path: Path) -> None:
+    """Remove an attempt-private staging directory cleanly on real or virtual filesystems."""
+    try:
+        if not path.exists():
+            return
+        if path.is_file() or path.is_symlink():
+            path.unlink(missing_ok=True)
+            return
+        entries = sorted(path.rglob("*"), key=lambda p: len(p.parts), reverse=True)
+        for entry in entries:
+            try:
+                if entry.is_file() or entry.is_symlink():
+                    entry.unlink(missing_ok=True)
+                elif entry.is_dir():
+                    entry.rmdir()
+            except OSError:
+                pass
+        path.rmdir()
+    except OSError:
+        pass
 
 
 def _require_strict_int(
@@ -299,6 +369,12 @@ def delphi_to_dialectic(
                         raise HarnessError(
                             f"Approval attribution mismatch in {target_dir_candidate}: "
                             f"handoff_manifest gate_note ({man_note_norm!r}) != approved note ({exp_note_norm!r})."
+                        )
+                    ctx_note_norm = _extract_operator_gate_note_section(context_file.read_text(encoding="utf-8"))
+                    if ctx_note_norm != exp_note_norm.strip():
+                        raise HarnessError(
+                            f"Approval attribution mismatch in {target_dir_candidate}: "
+                            f"delphi_context.md gate note ({ctx_note_norm!r}) != approved note ({exp_note_norm.strip()!r})."
                         )
 
                 out: Dict[str, Any] = {
@@ -644,21 +720,20 @@ def delphi_to_dialectic(
                     "Refusing to attribute Stage 2 output to a different approval; re-run --resume."
                 )
 
-        if gate_note and context_path.is_file():
-            existing_ctx = context_path.read_text(encoding="utf-8")
-            if "## Operator Gate Approval Note" not in existing_ctx:
-                atomic_write_text(
-                    context_path,
-                    existing_ctx.rstrip() + f"\n\n## Operator Gate Approval Note\n\n{gate_note}\n",
-                )
-
+        prev_ctx = context_path.read_text(encoding="utf-8") if context_path.is_file() else None
         prev_anchor = anchor_target.read_text(encoding="utf-8") if anchor_target.is_file() else None
         prev_manifest = manifest_target.read_text(encoding="utf-8") if manifest_target.is_file() else None
-        anchor_path = atomic_write_json(anchor_target, anchor)
-        manifest_path = atomic_write_json(manifest_target, manifest)
 
-        if gate_enforced:
-            try:
+        try:
+            if prev_ctx is not None:
+                updated_ctx = _upsert_operator_gate_note_section(prev_ctx, gate_note if gate_is_approved else None)
+                if updated_ctx != prev_ctx:
+                    atomic_write_text(context_path, updated_ctx)
+
+            anchor_path = atomic_write_json(anchor_target, anchor)
+            manifest_path = atomic_write_json(manifest_target, manifest)
+
+            if gate_enforced:
                 update_run_state_status(
                     target_dir,
                     "completed",
@@ -670,16 +745,20 @@ def delphi_to_dialectic(
                         "gate_decision_hash": exec_decision_hash,
                     },
                 )
-            except OSError:
-                for path_obj, prev_text in ((manifest_target, prev_manifest), (anchor_target, prev_anchor)):
-                    try:
-                        if prev_text is not None:
-                            atomic_write_text(path_obj, prev_text)
-                        else:
-                            path_obj.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                raise
+        except OSError:
+            for path_obj, prev_text in (
+                (manifest_target, prev_manifest),
+                (anchor_target, prev_anchor),
+                (context_path, prev_ctx),
+            ):
+                try:
+                    if prev_text is not None:
+                        atomic_write_text(path_obj, prev_text)
+                    else:
+                        path_obj.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
 
     res: Dict[str, Any] = {
         "status": "completed",
@@ -931,6 +1010,12 @@ def premortem_to_fmea(
                         raise HarnessError(
                             f"Approval attribution mismatch in {pipe_dir_candidate}: "
                             f"fmea_result.json gate_note ({fmea_note_norm!r}) != approved note ({exp_note_norm!r})."
+                        )
+                    sum_s2_note = "" if sum_stage2.get("gate_note") is None else str(sum_stage2.get("gate_note"))
+                    if sum_s2_note != exp_note_norm:
+                        raise HarnessError(
+                            f"Approval attribution mismatch in {pipe_dir_candidate}: "
+                            f"pipeline_summary stage2_fmea.gate_note ({sum_s2_note!r}) != approved note ({exp_note_norm!r})."
                         )
                     saved_prov = saved_sum.get("gate_execution_provenance")
                     if not isinstance(saved_prov, Mapping):
@@ -1211,20 +1296,18 @@ def premortem_to_fmea(
     final_providers = gate_overrides.get("providers") or eff_providers
     final_profile = str(gate_overrides.get("profile") or eff_profile)
 
-    fmea_res = run_fmea(
-        target_path=stage2_target_path,
-        plan_text=eff_plan_text,
-        seed_failure_modes=pm_res["failure_modes"],
-        severity_policy=final_severity_policy,
-        providers=final_providers,
-        profile=final_profile,
-        run_dir=fmea_dir,
-        redact_secrets=redact_secrets,
-        allow_no_zdr=allow_no_zdr,
-        providers_override=providers_override,
-        strict_mock_only=strict_mock_only,
-        gate_note=gate_note,
-    )
+    # Attempt-isolated staging paths: ALL Stage 2 work (FMEA run + Markdown/HTML rendering)
+    # executes into attempt-private staging paths OUTSIDE run_dir_lock so concurrent attempts
+    # NEVER deadlock, NEVER overwrite each other's files, and a rejected/stale attempt NEVER
+    # deletes or mutates canonical artifacts published by a newer winning approval!
+    attempt_id = uuid.uuid4().hex[:12]
+    stage_fmea_dir = pipe_dir / f".stage2_{attempt_id}_fmea"
+    stage_md_path = pipe_dir / f".stage2_{attempt_id}_pipeline_report.md"
+    stage_html_path = pipe_dir / f".stage2_{attempt_id}_report.html"
+
+    p_md_path = pipe_dir / "pipeline_report.md"
+    p_html_path = pipe_dir / "report.html"
+    p_json_path = pipe_dir / "pipeline_summary.json"
 
     def _verify_gate_still_matches() -> None:
         if not gate_enforced:
@@ -1253,122 +1336,173 @@ def premortem_to_fmea(
                 "to execute Stage 2 under the latest approval."
             )
 
-    # Fast pre-report check (avoids writing reports if gate already changed during run_fmea).
-    _verify_gate_still_matches()
-
-    # Render reports OUTSIDE run_dir_lock so concurrent approve_gate/reject_gate threads cannot deadlock.
-    high_items = [r for r in fmea_res["rows"] if r["action_priority"] == "H"]
-    p_md_path = pipe_dir / "pipeline_report.md"
-    p_html_path = pipe_dir / "report.html"
-    p_md = atomic_write_text(
-        p_md_path,
-        f"# Pre-mortem -> FMEA Risk Hardening Pipeline: {display_name}\n\n"
-        f"- **Stage 1 Pre-mortem Causes:** `{len(pm_res['failure_modes'])}`\n"
-        f"- **Stage 2 FMEA Action Priority:** `H={fmea_res['ap_counts']['H']}` | "
-        f"`M={fmea_res['ap_counts']['M']}` | `L={fmea_res['ap_counts']['L']}`\n"
-        f"- **Snapshot Diff:** {'; '.join(pm_res['snapshot_diff']['summary'])}\n\n"
-        f"## Immediate Blockers (AP = H)\n\n"
-        + (
-            "\n".join(
-                f"- **[{r['id']}]** {r['failure_mode']} (S={r['S']}, O={r['O']}, D={r['D']}, RPN={r['rpn']})"
-                for r in high_items
-            )
-            or "- None (zero AP=H items)."
+    try:
+        raw_fmea_res = run_fmea(
+            target_path=stage2_target_path,
+            plan_text=eff_plan_text,
+            seed_failure_modes=pm_res["failure_modes"],
+            severity_policy=final_severity_policy,
+            providers=final_providers,
+            profile=final_profile,
+            run_dir=stage_fmea_dir,
+            redact_secrets=redact_secrets,
+            allow_no_zdr=allow_no_zdr,
+            providers_override=providers_override,
+            strict_mock_only=strict_mock_only,
+            gate_note=gate_note,
         )
-        + "\n",
-    )
-    p_html = write_report_html(
-        p_html_path,
-        method="fmea",
-        title=f"Pre-mortem -> FMEA: {display_name}",
-        data=fmea_res,
-        subtitle=(
-            f"Pre-mortem Causes: {len(pm_res['failure_modes'])} -> "
-            f"FMEA H={fmea_res['ap_counts']['H']}, M={fmea_res['ap_counts']['M']}, L={fmea_res['ap_counts']['L']}"
-        ),
-    )
 
-    p_json_path = pipe_dir / "pipeline_summary.json"
-    summary: Dict[str, Any] = {
-        "status": "completed",
-        "pipeline": "premortem-to-fmea",
-        "run_id": run_id,
-        "out_dir": str(pipe_dir),
-        "target": display_name,
-        "target_type": saved_target_type,
-        "horizon": eff_horizon,
-        "premortem_findings_count": len(pm_res["failure_modes"]),
-        "fmea_ap_counts": fmea_res["ap_counts"],
-        "high_priority_failure_modes": high_items,
-        "snapshot_diff": pm_res["snapshot_diff"],
-        "stage1_premortem": pm_res,
-        "stage2_fmea": fmea_res,
-        "elapsed_sec": round(time.monotonic() - t0, 3),
-        "artifacts": {
-            "pipeline_summary": str(p_json_path),
-            "pipeline_report": str(p_md),
-            "report_html": str(p_html),
-            "premortem_dir": str(pm_dir),
-            "fmea_dir": str(fmea_dir),
-            "history_dir": str(shared_history),
-        },
-    }
-    if active_gate is not None:
-        summary["gate"] = active_gate
-        summary["gate_decision_hash"] = exec_decision_hash
-        summary["gate_execution_provenance"] = {
-            "gate_id": gate_id,
-            "decision_hash": exec_decision_hash,
-            "providers": list(fmea_res.get("providers") or []),
-            "profile": final_profile,
-            "severity_policy": final_severity_policy,
-            "note": gate_note or "",
-        }
+        # Fast pre-report check (avoids rendering reports if gate already changed during run_fmea).
+        _verify_gate_still_matches()
 
-    # Critical section serialized with decide_gate() under run_dir_lock:
-    # re-verify gate state & decision_hash BEFORE committing pipeline_summary.json and
-    # run_state.json so an approval/rejection occurring during report rendering or commit
-    # can NEVER produce a completed run attributed to a mismatched or rejected gate!
-    with run_dir_lock(pipe_dir):
-        try:
-            _verify_gate_still_matches()
-        except HarnessError:
-            for uncommitted in (p_md_path, p_html_path):
-                try:
-                    uncommitted.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            raise
+        # Rewrite staging paths -> canonical `stage2_fmea` paths in memory and staged fmea_result.json.
+        fmea_res: Dict[str, Any] = _rewrite_stage_paths(raw_fmea_res, stage_fmea_dir, fmea_dir)
+        staged_fmea_json = stage_fmea_dir / "fmea_result.json"
+        if staged_fmea_json.is_file():
+            atomic_write_json(staged_fmea_json, fmea_res)
 
-        prev_summary_text = p_json_path.read_text(encoding="utf-8") if p_json_path.is_file() else None
-        p_json = atomic_write_json(p_json_path, summary)
-
-        if gate_enforced:
-            try:
-                update_run_state_status(
-                    pipe_dir,
-                    "completed",
-                    extra={
-                        "pipeline": "premortem-to-fmea",
-                        "run_id": run_id,
-                        "fmea_ap_counts": fmea_res["ap_counts"],
-                        "pipeline_summary": str(p_json),
-                        "gate_approved": bool(active_gate and active_gate.get("status") == "approved"),
-                        "gate_decision_hash": exec_decision_hash,
-                    },
+        # Render reports into attempt-private staging files OUTSIDE run_dir_lock so concurrent
+        # approve_gate/reject_gate/resume threads cannot deadlock or interfere.
+        high_items = [r for r in fmea_res["rows"] if r["action_priority"] == "H"]
+        md_content = (
+            f"# Pre-mortem -> FMEA Risk Hardening Pipeline: {display_name}\n\n"
+            f"- **Stage 1 Pre-mortem Causes:** `{len(pm_res['failure_modes'])}`\n"
+            f"- **Stage 2 FMEA Action Priority:** `H={fmea_res['ap_counts']['H']}` | "
+            f"`M={fmea_res['ap_counts']['M']}` | `L={fmea_res['ap_counts']['L']}`\n"
+            f"- **Snapshot Diff:** {'; '.join(pm_res['snapshot_diff']['summary'])}\n\n"
+            f"## Immediate Blockers (AP = H)\n\n"
+            + (
+                "\n".join(
+                    f"- **[{r['id']}]** {r['failure_mode']} (S={r['S']}, O={r['O']}, D={r['D']}, RPN={r['rpn']})"
+                    for r in high_items
                 )
+                or "- None (zero AP=H items)."
+            )
+            + "\n"
+        )
+        atomic_write_text(stage_md_path, md_content)
+        write_report_html(
+            stage_html_path,
+            method="fmea",
+            title=f"Pre-mortem -> FMEA: {display_name}",
+            data=fmea_res,
+            subtitle=(
+                f"Pre-mortem Causes: {len(pm_res['failure_modes'])} -> "
+                f"FMEA H={fmea_res['ap_counts']['H']}, M={fmea_res['ap_counts']['M']}, L={fmea_res['ap_counts']['L']}"
+            ),
+        )
+        html_content = stage_html_path.read_text(encoding="utf-8") if stage_html_path.is_file() else ""
+
+        summary: Dict[str, Any] = {
+            "status": "completed",
+            "pipeline": "premortem-to-fmea",
+            "run_id": run_id,
+            "out_dir": str(pipe_dir),
+            "target": display_name,
+            "target_type": saved_target_type,
+            "horizon": eff_horizon,
+            "premortem_findings_count": len(pm_res["failure_modes"]),
+            "fmea_ap_counts": fmea_res["ap_counts"],
+            "high_priority_failure_modes": high_items,
+            "snapshot_diff": pm_res["snapshot_diff"],
+            "stage1_premortem": pm_res,
+            "stage2_fmea": fmea_res,
+            "elapsed_sec": round(time.monotonic() - t0, 3),
+            "artifacts": {
+                "pipeline_summary": str(p_json_path),
+                "pipeline_report": str(p_md_path),
+                "report_html": str(p_html_path),
+                "premortem_dir": str(pm_dir),
+                "fmea_dir": str(fmea_dir),
+                "history_dir": str(shared_history),
+            },
+        }
+        if active_gate is not None:
+            summary["gate"] = active_gate
+            summary["gate_decision_hash"] = exec_decision_hash
+            summary["gate_execution_provenance"] = {
+                "gate_id": gate_id,
+                "decision_hash": exec_decision_hash,
+                "providers": list(fmea_res.get("providers") or []),
+                "profile": final_profile,
+                "severity_policy": final_severity_policy,
+                "note": gate_note or "",
+            }
+
+        # Collect staged FMEA files into memory before acquiring lock so commit is minimal & atomic.
+        staged_fmea_payloads: List[tuple[Path, str]] = []
+        if stage_fmea_dir.is_dir():
+            for sp in sorted(stage_fmea_dir.rglob("*")):
+                if sp.is_file():
+                    staged_fmea_payloads.append((sp.relative_to(stage_fmea_dir), sp.read_text(encoding="utf-8")))
+
+        # Critical section serialized with decide_gate() and concurrent resumes under run_dir_lock:
+        # 1. Re-verify gate state & decision_hash BEFORE touching ANY canonical file.
+        # 2. Snapshot pre-existing canonical files for rollback on OSError.
+        # 3. Publish stage2_fmea/, pipeline_report.md, report.html, pipeline_summary.json, run_state.json.
+        with run_dir_lock(pipe_dir):
+            _verify_gate_still_matches()
+
+            prev_canonical: Dict[Path, Optional[str]] = {
+                p_md_path: p_md_path.read_text(encoding="utf-8") if p_md_path.is_file() else None,
+                p_html_path: p_html_path.read_text(encoding="utf-8") if p_html_path.is_file() else None,
+                p_json_path: p_json_path.read_text(encoding="utf-8") if p_json_path.is_file() else None,
+            }
+            existing_fmea_files: List[Path] = []
+            if fmea_dir.is_dir():
+                for ep in sorted(fmea_dir.rglob("*")):
+                    if ep.is_file():
+                        existing_fmea_files.append(ep)
+                        prev_canonical[ep] = ep.read_text(encoding="utf-8")
+
+            staged_rel_set = {rel for rel, _ in staged_fmea_payloads}
+            written_targets: List[Path] = []
+            try:
+                fmea_dir.mkdir(parents=True, exist_ok=True)
+                for ep in existing_fmea_files:
+                    if ep.relative_to(fmea_dir) not in staged_rel_set:
+                        ep.unlink(missing_ok=True)
+                for rel, text_body in staged_fmea_payloads:
+                    dst = fmea_dir / rel
+                    if dst not in prev_canonical:
+                        prev_canonical[dst] = None
+                    written_targets.append(dst)
+                    atomic_write_text(dst, text_body)
+
+                written_targets.extend([p_md_path, p_html_path, p_json_path])
+                atomic_write_text(p_md_path, md_content)
+                atomic_write_text(p_html_path, html_content)
+                p_json = atomic_write_json(p_json_path, summary)
+
+                if gate_enforced:
+                    update_run_state_status(
+                        pipe_dir,
+                        "completed",
+                        extra={
+                            "pipeline": "premortem-to-fmea",
+                            "run_id": run_id,
+                            "fmea_ap_counts": fmea_res["ap_counts"],
+                            "pipeline_summary": str(p_json),
+                            "gate_approved": bool(active_gate and active_gate.get("status") == "approved"),
+                            "gate_decision_hash": exec_decision_hash,
+                        },
+                    )
             except OSError:
-                try:
-                    if prev_summary_text is not None:
-                        atomic_write_text(p_json_path, prev_summary_text)
-                    else:
-                        p_json_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                for uncommitted in (p_md_path, p_html_path):
+                for path_obj, prev_text in prev_canonical.items():
                     try:
-                        uncommitted.unlink(missing_ok=True)
+                        if prev_text is not None:
+                            atomic_write_text(path_obj, prev_text)
+                        else:
+                            path_obj.unlink(missing_ok=True)
                     except OSError:
                         pass
                 raise
+    finally:
+        # Clean ONLY this attempt's private staging artifacts — NEVER shared canonical outputs!
+        for tmp_file in (stage_md_path, stage_html_path):
+            try:
+                tmp_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+        _rmtree_quiet(stage_fmea_dir)
     return summary
