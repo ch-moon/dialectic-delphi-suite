@@ -149,6 +149,7 @@ class AgyCLIProvider(ProviderAdapter):
         binary_cmd: Optional[Sequence[str]] = None,
         require_binary: bool = False,
         validate_read_paths: Optional[bool] = None,
+        verified_read_files: Optional[Sequence[Any]] = None,
     ) -> BuiltCommand:
         target_model = request.model or self.default_model
         assert_model_zdr(target_model, allow_no_zdr=request.allow_no_zdr)
@@ -172,6 +173,7 @@ class AgyCLIProvider(ProviderAdapter):
             iso_path,
             skip_sanitizer=request.skip_sanitizer,
             validate_exists=check_exists,
+            verified_read_files=verified_read_files,
         )
 
         full_prompt = request.prompt
@@ -239,7 +241,9 @@ class AgyCLIProvider(ProviderAdapter):
         )
 
     def invoke(self, request: ProviderRequest) -> ProviderResponse:
-        target_model, clean_prompt, clean_sys, clean_schema, redacted_count = self._preflight(request)
+        target_model, clean_prompt, clean_sys, clean_schema, redacted_count, verified_files = (
+            self._preflight_with_read_files(request)
+        )
         effective_req = ProviderRequest(
             prompt=clean_prompt,
             system_prompt=clean_sys,
@@ -258,7 +262,12 @@ class AgyCLIProvider(ProviderAdapter):
         )
 
         with sandbox_dir("dsuite_agy_") as iso:
-            built = self.build_command(effective_req, iso, require_binary=True)
+            built = self.build_command(
+                effective_req,
+                iso,
+                require_binary=True,
+                verified_read_files=verified_files if request.read_paths else None,
+            )
             proc = run_isolated_process(
                 built.cmd,
                 cwd=iso,

@@ -141,6 +141,14 @@ _SECURITY_BOUNDARY_PATTERNS = (
     r"\brotate\b",
     r"\bbreach(?:ed)?\b",
     r"\bcompromis(?:e|ed)\b",
+    r"\bhack(?:ed|ing|er|s)?\b",
+    r"\bransomware\b",
+    r"\bmalware\b",
+    r"\bintrusion\b",
+    r"\bexfiltrat(?:e|ed|ion)\b",
+    r"\bunauthorized\b",
+    r"\bbackdoor\b",
+    r"\bddos\b",
     r"\bvulnerabilit(?:y|ies)\b",
     r"\bexploit(?:ed)?\b",
     r"\bpermission(?:s)?\b",
@@ -160,6 +168,11 @@ _SECURITY_BOUNDARY_PATTERNS = (
     r"키\s*교체",
     r"유출",
     r"침해",
+    r"해킹",
+    r"탈취",
+    r"랜섬웨어",
+    r"악성\s*코드",
+    r"무단\s*접근",
     r"취약점",
     r"데이터\s*손실",
     r"개인정보",
@@ -443,17 +456,19 @@ def route_problem(
     cross = bool(cross_project) if cross_project is not None else _matches_any(text, _CROSS_PROJECT_PATTERNS)
     sec = bool(security_boundary) if security_boundary is not None else _matches_any(text, _SECURITY_BOUNDARY_PATTERNS)
 
-    # NEVER skip security/incident/credential prompts as trivial even if "dev server" or
+    # NEVER skip security/incident/credential prompts OR irreversible/strategic decisions
+    # (pricing, migrations, architecture, contracts) as trivial even if "dev server" or
     # "locally" appears; also never misclassify explicit 2-of-3 high-stakes overrides.
     explicit_high_stakes = sum(
         1 for flag in (irreversible, cross_project, security_boundary) if flag is True
     )
-    if sec or explicit_high_stakes >= 2:
+    if sec or irr or explicit_high_stakes >= 2:
         trivial = False
 
-    # For routine local dev/docs tasks with no explicit override and no security boundary,
-    # do not inflate incidental words like "platform" into a cross-project panel trigger.
-    if trivial and not sec and explicit_high_stakes == 0:
+    # For routine local dev/docs tasks with no explicit override, no security boundary,
+    # and no irreversible/strategic signal, do not inflate incidental words like "platform"
+    # into a cross-project panel trigger.
+    if trivial and not sec and not irr and explicit_high_stakes == 0:
         if irreversible is None:
             irr = False
         if cross_project is None:

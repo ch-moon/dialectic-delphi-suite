@@ -80,6 +80,14 @@ _BENIGN_LOOKUP_PREFIXES: Tuple[str, ...] = (
     "getenv(",
 )
 
+_BENIGN_YAML_ENV_PREFIXES: Tuple[str, ...] = (
+    "os.environ",
+    "os.getenv",
+    "process.env",
+    "$env:",
+    "$env.",
+)
+
 _CODE_EXPR_SEGMENT = r"[A-Za-z_$][A-Za-z0-9_$]*(?:\([^()\r\n]*\)|\[[^\[\]\r\n]*\])?"
 _CODE_CALL_OR_SUBSCRIPT_RE = re.compile(
     rf"^(?:await[ \t]+)?"
@@ -92,8 +100,13 @@ _DOTTED_ATTR_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-
 _BARE_VAR_IDENT_RE = re.compile(r"^[a-z][a-zA-Z_]{0,31}$")
 
 
-def _strip_inline_code_comment(expr: str) -> str:
-    """Strip trailing inline comments (``# ...`` or `` // ...``) outside quotes and trailing ``;,``."""
+def _strip_inline_code_comment(expr: str, *, require_space_before_hash: bool = False) -> str:
+    """Strip trailing inline comments (``# ...`` or `` // ...``) outside quotes and trailing ``;,``.
+
+    When ``require_space_before_hash=True`` (YAML 1.2 §6.6 rules), ``#`` starts an inline
+    comment ONLY when preceded by whitespace or at index 0 so unquoted YAML values with
+    embedded ``#`` characters are preserved intact.
+    """
     in_single = False
     in_double = False
     escaped = False
@@ -112,7 +125,7 @@ def _strip_inline_code_comment(expr: str) -> str:
             in_double = not in_double
             continue
         if not in_single and not in_double:
-            if ch == "#":
+            if ch == "#" and (not require_space_before_hash or idx == 0 or expr[idx - 1].isspace()):
                 out_end = idx
                 break
             if ch == "/" and idx + 1 < len(expr) and expr[idx + 1] == "/" and (idx == 0 or expr[idx - 1].isspace()):
@@ -312,17 +325,23 @@ def _is_benign_code_lookup(
     assign_op: str = "",
     full_rest: Optional[str] = None,
     allow_bare_var: bool = True,
+    allow_dotted_attr: bool = True,
+    is_yaml: bool = False,
 ) -> bool:
     """Skip benign unquoted source-code expressions (attribute lookups, calls, local vars).
 
     - ``allow_bare_var=True`` is ONLY used for spaced ``=`` code assignments
       (``token = my_var``, ``api_key = api_key``) — NEVER for YAML ``:`` lines so
-      single-word YAML passwords (``password: correctHorseBatteryStaple``,
-      ``password: supersecretword``) are always detected.
+      single-word YAML secrets are always detected.
+    - ``allow_dotted_attr=False`` + ``is_yaml=True`` on YAML ``:`` lines ensures dotted
+      YAML passphrases and ``#``-containing secrets are NEVER misclassified as code lookups.
     - NEVER called for quoted string literals or structured JSON values so secrets under
       sensitive JSON keys (even prefixed with ``config.`` or ``cfg.``) are always caught.
     """
-    raw_expr = _strip_inline_code_comment(full_rest if full_rest is not None else value)
+    raw_expr = _strip_inline_code_comment(
+        full_rest if full_rest is not None else value,
+        require_space_before_hash=is_yaml,
+    )
     v = value.strip()
     if not raw_expr and not v:
         return False
@@ -338,18 +357,19 @@ def _is_benign_code_lookup(
         if candidate and ("(" in candidate or "[" in candidate) and _CODE_CALL_OR_SUBSCRIPT_RE.match(candidate):
             return True
 
-    # 2. Dotted attribute lookup (e.g. secret = cfg.value, auth_token = process.env.AUTH_TOKEN)
-    #    Rejects secret-looking segments containing mixed case + digits so unquoted secrets
-    #    starting with `config.` are still caught.
-    for candidate in (raw_expr, stmt_expr, v):
-        if candidate and _DOTTED_ATTR_RE.match(candidate):
-            segments = candidate.split(".")
-            if not any(_segment_looks_like_secret_literal(seg) for seg in segments):
-                return True
+    # 2. Dotted attribute lookup ONLY for code `=` assignments (NEVER for YAML `:` dotted passphrases).
+    if allow_dotted_attr:
+        for candidate in (raw_expr, stmt_expr, v):
+            if candidate and _DOTTED_ATTR_RE.match(candidate):
+                segments = candidate.split(".")
+                if not any(_segment_looks_like_secret_literal(seg) for seg in segments):
+                    return True
 
     # 3. Known env/config prefixes when not a secret-looking literal
+    #    On YAML `:` lines, ONLY explicit environment-variable lookups are allowed.
+    prefixes = _BENIGN_YAML_ENV_PREFIXES if is_yaml else _BENIGN_LOOKUP_PREFIXES
     low = (stmt_expr or raw_expr or v).lower()
-    if any(low.startswith(prefix) for prefix in _BENIGN_LOOKUP_PREFIXES):
+    if any(low.startswith(prefix) for prefix in prefixes):
         tail = (stmt_expr or raw_expr or v).split(".", 1)[-1]
         if not _segment_looks_like_secret_literal(tail):
             return True
@@ -491,10 +511,10 @@ _ENV_ASSIGNMENT_SQUOTED_RE = re.compile(
     r"[ \t]*=[ \t]*'((?:\\'|[^'\r\n]){8,})'"
 )
 
-# Unquoted `=` assignment (handles `.env` lines and inline key=value secrets)
+# Unquoted `=` assignment (handles `.env` lines and inline key=value secrets, including embedded `#` without space)
 _ENV_ASSIGNMENT_UNQUOTED_RE = re.compile(
     rf"(?i)(?<![A-Za-z0-9_\-])({_SECRET_KEY_FRAGMENT})"
-    r"([ \t]*=[ \t]*)([^\s'\"#,;}\]\r\n]{8,})"
+    r"([ \t]*=[ \t]*)([^\s'\"#,;}\]\r\n][^\s'\",;}\]\r\n]{7,})"
 )
 
 # JSON / YAML quoted key-value pairs (supports spaces and embedded opposite quotes)
@@ -507,16 +527,17 @@ _STRUCTURED_ASSIGNMENT_SQUOTED_RE = re.compile(
     r"[ \t]*:[ \t]*'((?:\\'|[^'\r\n]){8,})'"
 )
 
-# YAML unquoted key-value lines (allows multi-word values, CRLF-safe)
+# YAML unquoted key-value lines (YAML 1.2 §6.6: `#` starts a comment ONLY after whitespace,
+# so embedded `#` inside unquoted scalar values is preserved intact)
 _STRUCTURED_ASSIGNMENT_YAML_LINE_RE = re.compile(
     rf"(?im)^[ \t]*(?:-[ \t]+)?({_SECRET_KEY_FRAGMENT})"
-    r"([ \t]*:[ \t]+)([^'\"#\{\[\}\]\r\n][^\r\n#]*?)(?=[ \t]*(?:$|#|(?:\r?\n)))"
+    r"([ \t]*:[ \t]+)([^'\"#\{\[\}\]\r\n][^\r\n]*?)(?=(?:[ \t]+#|[ \t]*(?:$|\r?\n)))"
 )
 
-# YAML/inline unquoted single-token key-value pairs anywhere on a line
+# YAML/inline unquoted single-token key-value pairs anywhere on a line (preserves embedded `#`)
 _STRUCTURED_ASSIGNMENT_YAML_RE = re.compile(
     rf"(?im)(?<![A-Za-z0-9_\-])({_SECRET_KEY_FRAGMENT})"
-    r"([ \t]*:[ \t]+)([^\s'\"#,\{\[\}\]\r\n]{8,})(?=[ \t]*(?:$|#|(?:\r?\n)))"
+    r"([ \t]*:[ \t]+)([^\s'\"#,\{\[\}\]\r\n][^\s'\",\{\[\}\]\r\n]{7,})(?=(?:[ \t]+#|[ \t]*(?:$|\r?\n|[,;}\]])))"
 )
 
 
@@ -606,7 +627,11 @@ def scan_secrets(text: str) -> List[SecretFinding]:
             line_end = len(text)
         full_rest = text[val_span[0] : line_end].rstrip("\r")
         if _is_placeholder(val) or _is_benign_code_lookup(
-            val, key=key, assign_op=assign_op, full_rest=full_rest
+            val,
+            key=key,
+            assign_op=assign_op,
+            full_rest=full_rest,
+            allow_dotted_attr=not (key.isupper() and assign_op == "="),
         ):
             continue
         occupied.append(val_span)
@@ -640,9 +665,10 @@ def scan_secrets(text: str) -> List[SecretFinding]:
                 )
             )
 
-    # 6a. YAML unquoted key-value lines (catches both single-word AND space-containing YAML secrets;
-    #     skips Python/TS type annotations like `api_key: Optional[str] = None` / `token: str = ""`
-    #     and NEVER skips bare single-word values as code variables)
+    # 6a. YAML unquoted key-value lines (catches single-word, dotted, `#`-containing, and
+    #     space-containing YAML secrets; skips Python/TS type annotations like
+    #     `api_key: Optional[str] = None` / `token: str = ""` and NEVER treats dotted YAML
+    #     scalars or bare words as code variables)
     for match in _STRUCTURED_ASSIGNMENT_YAML_LINE_RE.finditer(text):
         val_span = match.span(3)
         if _overlaps(val_span, occupied):
@@ -656,7 +682,13 @@ def scan_secrets(text: str) -> List[SecretFinding]:
             _is_placeholder(val)
             or _is_python_type_annotation_rhs(val, key=key)
             or _is_benign_code_lookup(
-                val, key=key, assign_op=assign_op, full_rest=val, allow_bare_var=False
+                val,
+                key=key,
+                assign_op=assign_op,
+                full_rest=val,
+                allow_bare_var=False,
+                allow_dotted_attr=False,
+                is_yaml=True,
             )
         ):
             continue
@@ -671,7 +703,7 @@ def scan_secrets(text: str) -> List[SecretFinding]:
             )
         )
 
-    # 6b. YAML/inline unquoted single-token assignments anywhere on a line (never skips bare words)
+    # 6b. YAML/inline unquoted single-token assignments anywhere on a line (never skips bare/dotted words)
     for match in _STRUCTURED_ASSIGNMENT_YAML_RE.finditer(text):
         val_span = match.span(3)
         if _overlaps(val_span, occupied):
@@ -683,7 +715,13 @@ def scan_secrets(text: str) -> List[SecretFinding]:
             _is_placeholder(val)
             or _is_python_type_annotation_rhs(val, key=key)
             or _is_benign_code_lookup(
-                val, key=key, assign_op=assign_op, full_rest=val, allow_bare_var=False
+                val,
+                key=key,
+                assign_op=assign_op,
+                full_rest=val,
+                allow_bare_var=False,
+                allow_dotted_attr=False,
+                is_yaml=True,
             )
         ):
             continue
@@ -938,11 +976,16 @@ def _is_env_secret_filename(name: str) -> bool:
 
 @dataclass(frozen=True)
 class VerifiedReadFile:
-    """Verified-clean scannable text file approved for isolated ``--read-path`` staging."""
+    """Immutable verified-clean scannable text snapshot approved for isolated ``--read-path`` staging.
+
+    Stores the exact ``content_bytes`` read and scanned once during pre-flight so staging
+    NEVER re-walks or re-reads the host filesystem (eliminating TOCTOU races).
+    """
 
     root_index: int
     source_path: Path
     stage_relpath: Path
+    content_bytes: bytes = b""
 
 
 def _is_mostly_printable_text(text: str) -> bool:
@@ -954,8 +997,8 @@ def _is_mostly_printable_text(text: str) -> bool:
     return (printable / len(text)) >= 0.85
 
 
-def _decode_scannable_text(raw: bytes) -> Optional[str]:
-    """Decode UTF-8, UTF-16 (BOM or BOM-less LE/BE), or UTF-32 text; return ``None`` for binary files."""
+def decode_scannable_text(raw: bytes) -> Optional[str]:
+    """Decode UTF-8, UTF-16 (BOM or BOM-less LE/BE), or UTF-32 (BOM or BOM-less LE/BE) text; return ``None`` for binary."""
     if not raw:
         return ""
 
@@ -981,7 +1024,39 @@ def _decode_scannable_text(raw: bytes) -> Optional[str]:
             return raw.decode("utf-8-sig", errors="replace")
         return raw.decode("utf-8", errors="replace")
 
-    # 4. BOM-less UTF-16LE / UTF-16BE detection (NUL-interleaved ASCII/text)
+    # 4. BOM-less UTF-32LE / UTF-32BE detection (check before UTF-16)
+    if len(raw) >= 8 and (len(raw) % 4 == 0):
+        sample4 = raw[:4096]
+        sample4 = sample4[: len(sample4) - (len(sample4) % 4)]
+        quads = len(sample4) // 4
+        if quads >= 2:
+            b0, b1, b2, b3 = sample4[0::4], sample4[1::4], sample4[2::4], sample4[3::4]
+            if (
+                b2.count(0) == quads
+                and b3.count(0) == quads
+                and b1.count(0) >= max(1, int(quads * 0.5))
+                and b0.count(0) <= int(quads * 0.05)
+            ):
+                try:
+                    decoded = raw.decode("utf-32-le", errors="strict")
+                    if _is_mostly_printable_text(decoded):
+                        return decoded
+                except UnicodeDecodeError:
+                    pass
+            if (
+                b0.count(0) == quads
+                and b1.count(0) == quads
+                and b2.count(0) >= max(1, int(quads * 0.5))
+                and b3.count(0) <= int(quads * 0.05)
+            ):
+                try:
+                    decoded = raw.decode("utf-32-be", errors="strict")
+                    if _is_mostly_printable_text(decoded):
+                        return decoded
+                except UnicodeDecodeError:
+                    pass
+
+    # 5. BOM-less UTF-16LE / UTF-16BE detection (NUL-interleaved ASCII/text)
     sample = raw[:4096]
     sample = sample[: len(sample) - (len(sample) % 2)]
     if len(sample) >= 4:
@@ -1012,8 +1087,35 @@ def _decode_scannable_text(raw: bytes) -> Optional[str]:
     return None
 
 
+_decode_scannable_text = decode_scannable_text
+
+
 def _is_within_root(path: Path, root: Path) -> bool:
     return path == root or root in path.parents
+
+
+def _is_link_or_reparse(path: Path) -> bool:
+    """Detect POSIX/Windows symlinks AND Windows NTFS directory junctions / reparse points."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    is_junction = getattr(os.path, "isjunction", None)
+    if callable(is_junction):
+        try:
+            if is_junction(path):
+                return True
+        except OSError:
+            return True
+    try:
+        st = os.lstat(path)
+        attrs = getattr(st, "st_file_attributes", 0)
+        if attrs & 0x0400:  # FILE_ATTRIBUTE_REPARSE_POINT (NTFS junctions / symlinks)
+            return True
+    except OSError:
+        return True
+    return False
 
 
 def collect_verified_read_path_files(
@@ -1023,17 +1125,18 @@ def collect_verified_read_path_files(
     max_bytes: int = 262_144,
     scan_content: bool = True,
 ) -> List[VerifiedReadFile]:
-    """Fail-closed scan and collect verified scannable text files from ``--read-path`` inputs.
+    """Fail-closed scan and snapshot verified scannable text files from ``--read-path`` inputs.
 
     Guarantees:
-    - Rejects missing paths, symlinks escaping a granted directory, unreadable files/dirs,
-      ``.env`` files (by raw or resolved name), ``> max_files`` total files, and ANY file
-      ``> max_bytes`` (checked BEFORE binary/UTF-16 classification!).
-    - Decodes and scans UTF-8, UTF-16 (with or without BOM), and UTF-32 text files so
-      UTF-16 secrets are caught instead of skipped as binary.
+    - Rejects missing paths, symlinks or Windows NTFS junctions/reparse points escaping
+      a granted directory, unreadable files/dirs, ``.env`` files (by raw or resolved name),
+      ``> max_files`` total files, and ANY file ``> max_bytes`` (checked BEFORE binary/UTF-16
+      classification!).
+    - Decodes and scans UTF-8, UTF-16 (with or without BOM), and UTF-32 (with or without
+      BOM) text files so UTF-16/UTF-32 secrets are caught instead of skipped as binary.
     - Excludes ``_SKIP_SCAN_DIRS`` (``.git``, ``node_modules``, ``.venv``, ``__pycache__``,
-      etc.) and unscanned binary files from the returned ``VerifiedReadFile`` list so
-      staging mirrors ONLY verified-scanned clean text files.
+      etc.) and unscanned binary files from the returned ``VerifiedReadFile`` list and
+      captures exact immutable ``content_bytes`` so staging NEVER re-walks host dirs (zero TOCTOU).
     """
     if max_files < 1 or max_bytes < 1:
         raise HarnessError(
@@ -1049,6 +1152,22 @@ def collect_verified_read_path_files(
             "Refusing to grant --read-path access to unreadable directories."
         ) from exc
 
+    def _assert_contained(entry_path: Path, root: Path, rel_display: str) -> Path:
+        is_reparse = _is_link_or_reparse(entry_path)
+        try:
+            target_resolved = entry_path.resolve()
+            real_resolved = Path(os.path.realpath(str(entry_path)))
+        except OSError as exc:
+            raise HarnessError(
+                f"Pre-flight --read-path scan could not resolve '{rel_display}': {exc}."
+            ) from exc
+        if not _is_within_root(target_resolved, root) or not _is_within_root(real_resolved, root):
+            kind_label = "symlink/junction" if is_reparse else "path"
+            raise HarnessError(
+                f"Pre-flight --read-path scan blocked {kind_label} '{rel_display}' escaping granted directory."
+            )
+        return target_resolved
+
     def _scan_one_file(
         file_path: Path,
         display: str,
@@ -1056,9 +1175,10 @@ def collect_verified_read_path_files(
         root_index: int,
         stage_relpath: Path,
         raw_name: Optional[str] = None,
+        root_bound: Optional[Path] = None,
     ) -> None:
         nonlocal files_scanned
-        resolved_file = file_path.resolve()
+        resolved_file = _assert_contained(file_path, root_bound, display) if root_bound is not None else file_path.resolve()
         if scan_content and (
             _is_env_secret_filename(resolved_file.name)
             or _is_env_secret_filename(file_path.name)
@@ -1099,7 +1219,7 @@ def collect_verified_read_path_files(
                 f"max_bytes={max_bytes} scan cap. Split the file or pass a smaller clean file "
                 "via --read-path <file>."
             )
-        text = _decode_scannable_text(raw)
+        text = decode_scannable_text(raw)
         if text is None:
             return  # unscanned binary file: excluded from staged read scope
         if scan_content:
@@ -1120,6 +1240,7 @@ def collect_verified_read_path_files(
                 root_index=root_index,
                 source_path=resolved_file,
                 stage_relpath=stage_relpath,
+                content_bytes=raw,
             )
         )
 
@@ -1140,8 +1261,20 @@ def collect_verified_read_path_files(
         if not rp.is_dir():
             raise HarnessError(f"Unsupported read_path (not a regular file or directory): {raw_rp}")
         dir_label = rp.name or "root"
-        for dirpath, dirnames, filenames in os.walk(rp, onerror=_on_walk_error):
-            dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_SCAN_DIRS)
+        for dirpath, dirnames, filenames in os.walk(rp, followlinks=False, onerror=_on_walk_error):
+            safe_dirnames: List[str] = []
+            for d in sorted(dirnames):
+                if d in _SKIP_SCAN_DIRS:
+                    continue
+                dpath = Path(dirpath) / d
+                try:
+                    rel_d = dpath.relative_to(rp).as_posix()
+                except ValueError:
+                    rel_d = d
+                _assert_contained(dpath, rp, rel_d)
+                safe_dirnames.append(d)
+            dirnames[:] = safe_dirnames
+
             for fname in sorted(filenames):
                 fpath = Path(dirpath) / fname
                 try:
@@ -1150,23 +1283,13 @@ def collect_verified_read_path_files(
                 except ValueError:
                     rel_path = Path(fname)
                     rel = fname
-                if fpath.is_symlink():
-                    try:
-                        target_resolved = fpath.resolve()
-                    except OSError as exc:
-                        raise HarnessError(
-                            f"Pre-flight --read-path scan could not resolve symlink '{rel}': {exc}."
-                        ) from exc
-                    if not _is_within_root(target_resolved, rp):
-                        raise HarnessError(
-                            f"Pre-flight --read-path scan blocked symlink '{rel}' escaping granted directory."
-                        )
                 _scan_one_file(
                     fpath,
                     rel,
                     root_index=idx,
                     stage_relpath=Path(f"{idx:02d}_{dir_label}") / rel_path,
                     raw_name=fname,
+                    root_bound=rp,
                 )
 
     return verified
@@ -1201,6 +1324,7 @@ __all__ = [
     "SecretFinding",
     "SecretLeakError",
     "VerifiedReadFile",
+    "decode_scannable_text",
     "scan_secrets",
     "redact_secrets",
     "sanitize_text",

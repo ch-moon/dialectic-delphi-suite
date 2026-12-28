@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from dsuite.core.isolation import HarnessError, atomic_write_text
-from dsuite.core.sanitizer import sanitize_text
+from dsuite.core.sanitizer import decode_scannable_text, sanitize_text
 from dsuite.core.schemas import fenced
 
 
@@ -242,7 +242,16 @@ def build_evidence_bundle(
         label, label_redacts = sanitize_text(label, redact=redact, source=f"label '{display_path}'")
         total_redacted += label_redacts
 
-        raw_text = file_path.read_text(encoding="utf-8", errors="replace")
+        try:
+            raw_bytes = file_path.read_bytes()
+        except OSError as exc:
+            raise HarnessError(f"Failed to read evidence source file '{display_path}': {exc}") from exc
+        raw_text = decode_scannable_text(raw_bytes)
+        if raw_text is None:
+            raise HarnessError(
+                f"Evidence source file '{display_path}' appears to be binary or an unsupported encoding "
+                "(supported text encodings: UTF-8, UTF-16 LE/BE, UTF-32 LE/BE)."
+            )
         # Scan FULL file text before line slicing (preserve_lines keeps exact line numbers when redacting)
         clean_full_text, full_r_count = sanitize_text(
             raw_text,

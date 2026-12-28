@@ -532,6 +532,31 @@ class TestFMEAEngine(unittest.TestCase):
         self.assertTrue(fmea_names_compatible("Latency > 200 ms", "Latency over 200 ms"))
         self.assertFalse(fmea_names_compatible("Latency > 200 ms", "Latency under 200 ms"))
         self.assertTrue(fmea_names_compatible("Data loss", "Data loss during disk crash"))
+        # Round-5 FMEA numeric & preposition & general SI guards:
+        self.assertFalse(fmea_names_compatible("출력 > .5 MW", "출력 > 5 MW"))
+        self.assertFalse(fmea_names_compatible("출력 > 1e3 W", "출력 > 1e6 W"))
+        self.assertTrue(fmea_names_compatible("출력 > .5 MW", "출력 > 0.5 MW"))
+        self.assertTrue(fmea_names_compatible("출력 > 1e3 W", "출력 > 1000 W"))
+        self.assertFalse(fmea_names_compatible("출력 > 0.5 MW", "출력 초과"))
+        self.assertFalse(fmea_names_compatible("저항을 1 MΩ로 제한", "저항을 1 mΩ로 제한"))
+        self.assertFalse(fmea_names_compatible("에너지를 1 MWh로 제한", "에너지를 1 mWh로 제한"))
+        self.assertTrue(fmea_names_compatible("Refresh token race under peak load", "Refresh token race"))
+        self.assertTrue(fmea_names_compatible("Failover over primary region", "Failover"))
+        # Strict aggregation MUST reject H->L downgrade from .5 MW vs 5 MW and 1e3 W vs 1e6 W!
+        for canon_label, bad_label in (
+            ("출력 > .5 MW", "출력 > 5 MW"),
+            ("출력 > 1e3 W", "출력 > 1e6 W"),
+        ):
+            with self.assertRaises(ValueError):
+                fmea_aggregate_ratings(
+                    [
+                        {"evaluator_id": "A", "id": "FM-01", "failure_mode": canon_label, "S": 9, "O": 4, "D": 2},
+                        {"evaluator_id": "B", "id": "FM-01", "failure_mode": bad_label, "S": 9, "O": 1, "D": 1},
+                    ],
+                    expected_ids=["FM-01"],
+                    canonical_names={"FM-01": canon_label},
+                    strict_names=True,
+                )
         with self.assertRaises(ValueError):
             fmea_aggregate_ratings(
                 [
@@ -1084,6 +1109,35 @@ class TestRouterAndCatalog(unittest.TestCase):
         self.assertTrue(sec_dev["two_of_three"]["heavy_panel_warranted"])
         self.assertFalse(sec_dev["skip_suite"])
         self.assertGreaterEqual(len(sec_dev["recommended_methods"]), 1)
+
+        # Round-5 router overrides: hacked / 해킹 & locally + pricing/migration MUST NEVER be skipped!
+        for non_trivial_q in (
+            "Our dev server got hacked; how should we contain and recover?",
+            "개발 서버 해킹 사고 대응 절차 수립",
+            "Should we change our pricing model for locally hosted enterprise tiers?",
+            "Should we migrate our PostgreSQL database locally before cloud rollout?",
+        ):
+            with self.subTest(non_trivial_query=non_trivial_q):
+                r_nt = route_problem(non_trivial_q)
+                self.assertFalse(r_nt["trivial_task_detected"])
+                self.assertFalse(r_nt["skip_suite"])
+                self.assertGreaterEqual(len(r_nt["recommended_methods"]), 1)
+
+        # Round-5 general SI unit case preservation across NGT & SODA (MΩ/mΩ, MWh/mWh, .5/5, 1e3/1e6)
+        from dsuite.math_engines.soda import soda_normalize_label
+        for pair in (
+            ("저항을 1 MΩ로 제한", "저항을 1 mΩ로 제한"),
+            ("에너지를 1 MWh로 제한", "에너지를 1 mWh로 제한"),
+            ("대역폭을 10 MB/s로 제한", "대역폭을 10 Mb/s로 제한"),
+            ("출력 > .5 MW 제한", "출력 > 5 MW 제한"),
+            ("출력 > 1e3 W 제한", "출력 > 1e6 W 제한"),
+        ):
+            with self.subTest(unit_pair=pair):
+                ded = ngt_dedup_ideas([pair[0], pair[1], "가동 정지"])
+                self.assertEqual(len(ded["unique_ideas"]), 3)
+                self.assertNotEqual(soda_normalize_label(pair[0]), soda_normalize_label(pair[1]))
+        # U+2126 OHM SIGN canonicalizes cleanly to U+03A9 GREEK CAPITAL LETTER OMEGA
+        self.assertEqual(soda_normalize_label("1 M\u2126로"), soda_normalize_label("1 M\u03a9로"))
 
         # Pricing decision query ("가격을 20% 올려야 할까?") cleanly recommends runnable methods (di/idea/ahp)
         price_ko = route_problem("가격을 20% 올려야 할까?")

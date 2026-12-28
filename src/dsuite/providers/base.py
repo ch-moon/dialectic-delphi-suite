@@ -5,7 +5,6 @@ from __future__ import annotations
 import abc
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
@@ -15,6 +14,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from dsuite.core.isolation import HarnessError, assert_not_recursive, scrub_env
 from dsuite.core.profiles import assert_model_zdr
 from dsuite.core.sanitizer import (
+    VerifiedReadFile,
     collect_verified_read_path_files,
     sanitize_json_value,
     sanitize_text,
@@ -219,10 +219,12 @@ class ProviderAdapter(abc.ABC):
     capabilities: ProviderCapabilities = ProviderCapabilities(tier="frontier", family="unknown")
     default_model: str = ""
 
-    def _validate_read_paths(self, request: ProviderRequest) -> Tuple[str, ...]:
-        """Validate ``request.read_paths`` support, existence, and pre-flight secret scan."""
+    def _validate_read_paths_verified(
+        self, request: ProviderRequest
+    ) -> Tuple[Tuple[str, ...], Tuple[VerifiedReadFile, ...]]:
+        """Validate ``request.read_paths`` support, existence, and capture verified byte snapshots ONCE."""
         if not request.read_paths:
-            return ()
+            return (), ()
         if not self.capabilities.supports_read_paths:
             raise HarnessError(
                 f"Provider '{self.name}' does not support --read-path / read_paths. "
@@ -238,9 +240,16 @@ class ProviderAdapter(abc.ABC):
             if not rp.exists():
                 raise HarnessError(f"read_path does not exist for provider '{self.name}': {raw_rp}")
             resolved.append(str(rp.resolve()))
-        if not request.skip_sanitizer:
-            scan_read_paths_for_secrets(resolved)
-        return tuple(resolved)
+        verified = collect_verified_read_path_files(
+            resolved,
+            scan_content=not request.skip_sanitizer,
+        )
+        return tuple(resolved), tuple(verified)
+
+    def _validate_read_paths(self, request: ProviderRequest) -> Tuple[str, ...]:
+        """Validate ``request.read_paths`` support, existence, and pre-flight secret scan."""
+        resolved, _ = self._validate_read_paths_verified(request)
+        return resolved
 
     def stage_read_paths(
         self,
@@ -251,20 +260,19 @@ class ProviderAdapter(abc.ABC):
         validate_exists: bool = True,
         max_files: int = 200,
         max_bytes: int = 262_144,
+        verified_read_files: Optional[Sequence[VerifiedReadFile]] = None,
     ) -> List[Path]:
         """Stage BOTH single-file and directory ``read_paths`` into ``iso_dir / "_staged_read_paths"``.
 
-        - Every existing file or directory is fail-closed scanned via
-          ``collect_verified_read_path_files`` (checking ``.env`` files, secrets,
-          ``max_files=200``, ``max_bytes=262_144`` BEFORE binary classification,
-          UTF-8/UTF-16/UTF-32 decoding, unreadable files/dirs, and escaping symlinks).
-        - Mirrors ONLY verified-scanned clean text files into
-          ``iso_dir / "_staged_read_paths"`` (single files at ``{idx:02d}_{name}``,
-          directories preserving relative paths under ``{idx:02d}_{dir_name}/...``),
-          physically EXCLUDING ``.git``, ``node_modules``, ``.venv``, ``__pycache__``,
-          and unscanned binary files so ``--add-dir`` NEVER points to a raw directory.
+        - When ``verified_read_files`` is supplied (captured during ``_preflight_with_read_files``),
+          stages ONLY those immutable pre-scanned ``content_bytes`` snapshots WITHOUT re-walking or
+          re-reading the host filesystem (eliminating TOCTOU races).
+        - Otherwise collects verified snapshots ONCE via ``collect_verified_read_path_files`` and
+          writes those exact scanned ``content_bytes`` directly into ``iso_dir / "_staged_read_paths"``
+          (physically excluding ``.git``, ``node_modules``, ``.venv``, ``__pycache__``, escaping
+          symlinks/junctions, and unscanned binary files).
         """
-        if not read_paths:
+        if not read_paths and verified_read_files is None:
             return []
         if not self.capabilities.supports_read_paths:
             raise HarnessError(
@@ -272,6 +280,34 @@ class ProviderAdapter(abc.ABC):
                 "Use a provider with read-path support (claude, agy, grok) or pass files "
                 "through a neutral evidence bundle."
             )
+
+        staged_dirs: List[Path] = []
+        seen_keys: set[str] = set()
+
+        def _append_unique(dir_path: Path) -> None:
+            key = str(dir_path)
+            norm_key = key.lower() if os.name == "nt" else key
+            if norm_key not in seen_keys:
+                seen_keys.add(norm_key)
+                staged_dirs.append(dir_path)
+
+        def _write_verified_snapshot(vfiles: Sequence[VerifiedReadFile]) -> Path:
+            staged_root = Path(iso_dir) / "_staged_read_paths"
+            staged_root.mkdir(parents=True, exist_ok=True)
+            for vf in vfiles:
+                dest = staged_root / vf.stage_relpath
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    dest.write_bytes(vf.content_bytes)
+                except OSError as exc:
+                    raise HarnessError(
+                        f"Failed to stage verified read_path file '{vf.stage_relpath.as_posix()}': {exc}"
+                    ) from exc
+            return staged_root.resolve()
+
+        if verified_read_files is not None:
+            _append_unique(_write_verified_snapshot(verified_read_files))
+            return staged_dirs
 
         existing_paths: List[Path] = []
         synthetic_paths: List[Path] = []
@@ -287,16 +323,6 @@ class ProviderAdapter(abc.ABC):
             else:
                 synthetic_paths.append(rp)
 
-        staged_dirs: List[Path] = []
-        seen_keys: set[str] = set()
-
-        def _append_unique(dir_path: Path) -> None:
-            key = str(dir_path)
-            norm_key = key.lower() if os.name == "nt" else key
-            if norm_key not in seen_keys:
-                seen_keys.add(norm_key)
-                staged_dirs.append(dir_path)
-
         if existing_paths:
             verified_files = collect_verified_read_path_files(
                 existing_paths,
@@ -304,18 +330,7 @@ class ProviderAdapter(abc.ABC):
                 max_bytes=max_bytes,
                 scan_content=not skip_sanitizer,
             )
-            staged_root = Path(iso_dir) / "_staged_read_paths"
-            staged_root.mkdir(parents=True, exist_ok=True)
-            for vf in verified_files:
-                dest = staged_root / vf.stage_relpath
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                try:
-                    shutil.copyfile(vf.source_path, dest)
-                except OSError as exc:
-                    raise HarnessError(
-                        f"Failed to stage verified read_path file '{vf.stage_relpath.as_posix()}': {exc}"
-                    ) from exc
-            _append_unique(staged_root.resolve())
+            _append_unique(_write_verified_snapshot(verified_files))
 
         for synth in synthetic_paths:
             _append_unique(synth)
@@ -329,8 +344,20 @@ class ProviderAdapter(abc.ABC):
         *,
         skip_sanitizer: bool = False,
         validate_exists: bool = True,
+        verified_read_files: Optional[Sequence[VerifiedReadFile]] = None,
     ) -> List[str]:
         """Resolve ``--add-dir`` CLI strings via ``stage_read_paths`` while preserving synthetic offline paths."""
+        if verified_read_files is not None:
+            return [
+                str(d)
+                for d in self.stage_read_paths(
+                    read_paths,
+                    iso_dir,
+                    skip_sanitizer=skip_sanitizer,
+                    validate_exists=validate_exists,
+                    verified_read_files=verified_read_files,
+                )
+            ]
         if not read_paths:
             return []
         if validate_exists:
@@ -382,18 +409,18 @@ class ProviderAdapter(abc.ABC):
                     result.append(raw_str)
         return result
 
-    def _preflight(
+    def _preflight_with_read_files(
         self,
         request: ProviderRequest,
-    ) -> Tuple[str, str, str, Optional[Dict[str, Any]], int]:
-        """Run mandatory recursion, ZDR, read_path, and secret-scanning gates before execution."""
+    ) -> Tuple[str, str, str, Optional[Dict[str, Any]], int, Tuple[VerifiedReadFile, ...]]:
+        """Run mandatory recursion, ZDR, read_path snapshot, and secret-scanning gates before execution."""
         assert_not_recursive(allow_recursive=request.allow_recursive)
         target_model = request.model or self.default_model
         assert_model_zdr(target_model, allow_no_zdr=request.allow_no_zdr)
-        self._validate_read_paths(request)
+        _, verified_files = self._validate_read_paths_verified(request)
 
         if request.skip_sanitizer:
-            return target_model, request.prompt, request.system_prompt, request.schema, 0
+            return target_model, request.prompt, request.system_prompt, request.schema, 0, verified_files
 
         clean_prompt, r1 = sanitize_text(
             request.prompt,
@@ -413,7 +440,15 @@ class ProviderAdapter(abc.ABC):
                 redact=request.redact_secrets,
                 source=f"{self.name} schema",
             )
-        return target_model, clean_prompt, clean_sys, clean_schema, r1 + r2 + r3
+        return target_model, clean_prompt, clean_sys, clean_schema, r1 + r2 + r3, verified_files
+
+    def _preflight(
+        self,
+        request: ProviderRequest,
+    ) -> Tuple[str, str, str, Optional[Dict[str, Any]], int]:
+        """Run mandatory recursion, ZDR, read_path, and secret-scanning gates before execution."""
+        target_model, clean_prompt, clean_sys, clean_schema, count, _ = self._preflight_with_read_files(request)
+        return target_model, clean_prompt, clean_sys, clean_schema, count
 
     @abc.abstractmethod
     def detect(self) -> DetectionInfo:

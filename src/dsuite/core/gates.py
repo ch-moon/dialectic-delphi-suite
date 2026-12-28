@@ -427,20 +427,33 @@ def assert_gate_binding(
         if run_state is not None:
             if not isinstance(run_state, Mapping):
                 raise HarnessError(f"Gate consistency failure: malformed run_state for approved gate '{gid}'.")
+            rs_run_id = run_state.get("run_id")
+            if not isinstance(rs_run_id, str) or not rs_run_id.strip():
+                raise HarnessError(
+                    f"Gate consistency failure: run_state.json is missing required non-empty run_id for gate '{gid}'."
+                )
+            if rs_run_id != bound_run_id or (expected_run_id is not None and rs_run_id != str(expected_run_id)):
+                raise HarnessError(
+                    f"Gate consistency failure: run_state.json run_id ({rs_run_id!r}) does not match "
+                    f"approved gate '{gid}' run_id ({bound_run_id!r})."
+                )
             rs_status = str(run_state.get("status") or "").strip().lower()
-            if rs_status in ("awaiting_gate", "gate_rejected"):
+            if rs_status not in ("gate_approved", "completed"):
                 raise HarnessError(
                     f"Gate consistency failure: run_state.json records status={rs_status!r}, "
-                    f"which conflicts with gate '{gid}' status='approved'."
+                    f"expected 'gate_approved' or 'completed' for approved gate '{gid}'."
                 )
-            if run_state.get("gate_approved") is False:
+            if run_state.get("gate_approved") is not True:
                 raise HarnessError(
-                    f"Gate consistency failure: run_state.json records gate_approved=False for gate '{gid}'."
+                    f"Gate consistency failure: run_state.json must record gate_approved=True for approved gate '{gid}', "
+                    f"got {run_state.get('gate_approved')!r}."
                 )
+            rs_latest_id = run_state.get("latest_gate_id")
             rs_latest = str(run_state.get("latest_gate_status") or "").strip().lower()
-            if rs_latest == "rejected":
+            if (rs_latest_id in (None, "", gid) or "latest_gate_status" in run_state) and rs_latest != "approved":
                 raise HarnessError(
-                    f"Gate consistency failure: run_state.json records latest_gate_status='rejected' for gate '{gid}'."
+                    f"Gate consistency failure: run_state.json records latest_gate_status={rs_latest!r} "
+                    f"for gate '{gid}', expected 'approved'."
                 )
             rs_gates = run_state.get("gates")
             if not isinstance(rs_gates, Mapping) or gid not in rs_gates or not isinstance(rs_gates[gid], Mapping):
@@ -453,6 +466,12 @@ def assert_gate_binding(
                 raise HarnessError(
                     f"Gate consistency failure: run_state.json mirrors gate '{gid}' as '{rs_g_status}', "
                     "which conflicts with gate file status='approved'."
+                )
+            rs_g_run_id = rs_gate.get("run_id")
+            if rs_g_run_id is not None and str(rs_g_run_id) != bound_run_id:
+                raise HarnessError(
+                    f"Gate consistency failure: run_state.json mirrored gate '{gid}' run_id ({rs_g_run_id!r}) "
+                    f"does not match gate run_id ({bound_run_id!r})."
                 )
             rs_dec_hash = rs_gate.get("decision_hash")
             if not isinstance(rs_dec_hash, str) or rs_dec_hash != expected_dec_hash:

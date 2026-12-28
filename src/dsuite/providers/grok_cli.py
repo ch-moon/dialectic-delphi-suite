@@ -451,6 +451,7 @@ class GrokCLIAdapter(ProviderAdapter):
         copy_auth: bool = False,
         require_binary: bool = False,
         validate_read_paths: Optional[bool] = None,
+        verified_read_files: Optional[Sequence[Any]] = None,
     ) -> BuiltCommand:
         target_model = request.model or self.default_model
         assert_model_zdr(target_model, allow_no_zdr=request.allow_no_zdr)
@@ -484,6 +485,7 @@ class GrokCLIAdapter(ProviderAdapter):
             iso_path,
             skip_sanitizer=request.skip_sanitizer,
             validate_exists=check_exists,
+            verified_read_files=verified_read_files,
         )
 
         inline_schema_arg: Optional[str] = None
@@ -588,7 +590,9 @@ class GrokCLIAdapter(ProviderAdapter):
         )
 
     def invoke(self, request: ProviderRequest) -> ProviderResponse:
-        target_model, clean_prompt, clean_sys, clean_schema, redacted_count = self._preflight(request)
+        target_model, clean_prompt, clean_sys, clean_schema, redacted_count, verified_files = (
+            self._preflight_with_read_files(request)
+        )
         effective_req = ProviderRequest(
             prompt=clean_prompt,
             system_prompt=clean_sys,
@@ -615,6 +619,7 @@ class GrokCLIAdapter(ProviderAdapter):
                 grok_home_dir=Path(home_tmp),
                 copy_auth=True,
                 require_binary=True,
+                verified_read_files=verified_files if request.read_paths else None,
             )
             proc = run_isolated_process(
                 built.cmd,

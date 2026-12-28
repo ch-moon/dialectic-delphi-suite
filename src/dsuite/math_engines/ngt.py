@@ -16,38 +16,13 @@ import random
 import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 
-# Translate Unicode comparison/math operators FIRST, then preserve ASCII operators
-# (<=, >=, !=, ==, <, >, =, +, -, %) and exact case for short SI unit symbols (MW != mW).
-_UNICODE_OP_TRANSLATION = str.maketrans({
-    "≤": "<=",
-    "≥": ">=",
-    "≠": "!=",
-    "＜": "<",
-    "＞": ">",
-    "＝": "=",
-    "−": "-",
-    "＋": "+",
-    "％": "%",
-})
-_CASE_SENSITIVE_SI_UNITS: frozenset[str] = frozenset({
-    "MW", "mW", "kW", "GW", "TW",
-    "kB", "kb", "MB", "Mb", "GB", "Gb", "TB", "Tb",
-    "Ms", "ms",
-    "MHz", "mHz", "kHz", "GHz",
-    "mA", "MA", "kA",
-    "mV", "MV", "kV",
-})
-# ASCII-letter boundaries preserve SI unit case EVEN when glued to digits OR Korean
-# postpositions (e.g. "출력을 1 MW로 제한" != "출력을 1 mW로 제한", "1MW로" == "1 MW로").
-_SI_UNIT_BOUNDARY_RE = re.compile(
-    r"(?<![A-Za-z])(MW|mW|kW|GW|TW|kB|kb|MB|Mb|GB|Gb|TB|Tb|Ms|ms|MHz|mHz|kHz|GHz|mA|MA|kA|mV|MV|kV)(?![A-Za-z])"
+from dsuite.math_engines._units import (
+    extract_canonical_numbers,
+    extract_case_sensitive_units,
+    normalize_math_text,
 )
-_STANDALONE_BANG_RE = re.compile(r"!(?!=)")
-_NON_DECIMAL_DOT_RE = re.compile(r"(?<!\d)\.(?!\d)|\.(?!\d)|(?<!\d)\.")
-_STRIP_PUNCT_RE = re.compile(r"[^\w\s.<>=!+\-%]+", flags=re.UNICODE)
+
 _OP_TOKEN_RE = re.compile(r"(<=|>=|!=|==|[<>=+\-%])")
-_WHITESPACE_RE = re.compile(r"\s+")
-_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
 
 
 def ngt_shuffle_candidates(
@@ -75,18 +50,7 @@ def ngt_shuffle_candidates(
 
 
 def _normalize_idea(text: str) -> str:
-    translated = (text or "").translate(_UNICODE_OP_TRANSLATION).strip()
-    cleaned = _STANDALONE_BANG_RE.sub(" ", translated)
-    cleaned = _NON_DECIMAL_DOT_RE.sub(" ", cleaned)
-    cleaned = _STRIP_PUNCT_RE.sub(" ", cleaned)
-    cleaned = _OP_TOKEN_RE.sub(r" \1 ", cleaned)
-    cleaned = _SI_UNIT_BOUNDARY_RE.sub(r" \1 ", cleaned)
-    tokens = [
-        tok if tok in _CASE_SENSITIVE_SI_UNITS else tok.lower()
-        for tok in _WHITESPACE_RE.split(cleaned.strip())
-        if tok
-    ]
-    return " ".join(tokens)
+    return normalize_math_text(text)
 
 
 def _tokenize(norm_text: str) -> set[str]:
@@ -119,7 +83,7 @@ def ngt_dedup_ideas(
     unique_ideas: List[str] = []
     unique_norms: List[str] = []
     unique_tokens: List[set[str]] = []
-    unique_nums: List[List[str]] = []
+    unique_nums: List[List[Any]] = []
     unique_ops: List[List[str]] = []
     unique_si: List[List[str]] = []
     merged_duplicates: List[Dict[str, Any]] = []
@@ -132,9 +96,9 @@ def ngt_dedup_ideas(
         valid_count += 1
         norm = _normalize_idea(text)
         tokens = _tokenize(norm)
-        nums = _NUMBER_RE.findall(norm)
+        nums = extract_canonical_numbers(text)
         ops = _OP_TOKEN_RE.findall(norm)
-        si_units = [tok for tok in norm.split(" ") if tok in _CASE_SENSITIVE_SI_UNITS]
+        si_units = extract_case_sensitive_units(text)
 
         matched_idx: Optional[int] = None
         matched_sim = 0.0

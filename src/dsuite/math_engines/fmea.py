@@ -13,6 +13,14 @@ import re
 import statistics
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
+from dsuite.math_engines._units import (
+    NUM_CORE_PATTERN,
+    extract_canonical_numbers,
+    extract_case_sensitive_units,
+    normalize_math_text,
+    translate_math_unicode,
+)
+
 AP_ORDER: Dict[str, int] = {"H": 0, "M": 1, "L": 2}
 
 # Official AIAG & VDA FMEA Handbook (1st Edition, June 2019)
@@ -59,37 +67,19 @@ AIAG_VDA_2019_AP_TABLE: Dict[str, Dict[str, Dict[str, str]]] = {
     },
 }
 
-_UNICODE_OP_TRANSLATION = str.maketrans({
-    "≤": "<=",
-    "≥": ">=",
-    "≠": "!=",
-    "＜": "<",
-    "＞": ">",
-    "＝": "=",
-    "−": "-",
-    "＋": "+",
-    "％": "%",
-})
-_STANDALONE_BANG_RE = re.compile(r"!(?!=)")
-# Keep decimal dots between digits (0.05 != 0.5) while stripping sentence/decorative dots
-_NON_DECIMAL_DOT_RE = re.compile(r"(?<!\d)\.(?!\d)|\.(?!\d)|(?<!\d)\.")
-_NORM_NAME_RE = re.compile(r"[^\w\s.<>=!+\-%]+", flags=re.UNICODE)
-_OP_TOKEN_RE = re.compile(r"(<=|>=|!=|==|[<>=+\-%])")
 _CMP_OP_RE = re.compile(r"(<=|>=|!=|==|[<>=])")
-# Extract signed decimal numbers from raw text BEFORE stripping dots or padding minus signs
-_SIGNED_NUM_RE = re.compile(r"(?<![A-Za-z0-9_.])-?\d+(?:\.\d+)?")
-_SI_UNIT_RE = re.compile(
-    r"(?<![A-Za-z])(MW|mW|kW|GW|TW|kB|kb|MB|Mb|GB|Gb|TB|Tb|Ms|ms|MHz|mHz|kHz|GHz|mA|MA|kA|mV|MV|kV)(?![A-Za-z])"
-)
+# Only canonicalize prose comparison words ("over", "under", "above", "below", "at least", etc.)
+# when immediately followed by a numeric literal so ordinary English prepositions like
+# "Refresh token race under peak load" are NEVER turned into `<`.
+_FOLLOWED_BY_NUM = rf"(?=\s*[+\-−]?{NUM_CORE_PATTERN})"
 _PROSE_CMP_SUBS: Sequence[tuple[re.Pattern[str], str]] = (
-    (re.compile(r"(?<![A-Za-z0-9])(?:greater\s+than\s+or\s+equal\s+to|at\s+least)(?![A-Za-z0-9])", re.IGNORECASE), " >= "),
-    (re.compile(r"(?<![A-Za-z0-9])(?:less\s+than\s+or\s+equal\s+to|at\s+most)(?![A-Za-z0-9])", re.IGNORECASE), " <= "),
-    (re.compile(r"(?<![A-Za-z0-9])(?:greater\s+than|more\s+than|exceeds|exceeding|above|over)(?![A-Za-z0-9])", re.IGNORECASE), " > "),
-    (re.compile(r"(?<![A-Za-z0-9])(?:less\s+than|fewer\s+than|below|under)(?![A-Za-z0-9])", re.IGNORECASE), " < "),
+    (re.compile(rf"(?<![A-Za-z0-9])(?:greater\s+than\s+or\s+equal\s+to|at\s+least|no\s+less\s+than){_FOLLOWED_BY_NUM}", re.IGNORECASE), " >= "),
+    (re.compile(rf"(?<![A-Za-z0-9])(?:less\s+than\s+or\s+equal\s+to|at\s+most|no\s+more\s+than){_FOLLOWED_BY_NUM}", re.IGNORECASE), " <= "),
+    (re.compile(rf"(?<![A-Za-z0-9])(?:greater\s+than|more\s+than|exceeds|exceeding|above|over){_FOLLOWED_BY_NUM}", re.IGNORECASE), " > "),
+    (re.compile(rf"(?<![A-Za-z0-9])(?:less\s+than|fewer\s+than|below|under){_FOLLOWED_BY_NUM}", re.IGNORECASE), " < "),
 )
 _NEGATION_EN_RE = re.compile(r"(?<![A-Za-z0-9])(?:not|no|never|without|cannot|can't|won't|don't|doesn't|isn't|aren't)(?![A-Za-z0-9])", flags=re.IGNORECASE)
 _NEGATION_KO_RE = re.compile(r"(?<![가-힣])안(?![가-힣])|안\s*(?:됨|함|되)|(?<![가-힣])미(?=[가-힣])|없")
-_WS_RE = re.compile(r"\s+")
 _FMEA_STOP_TOKENS: frozenset[str] = frozenset({
     "a", "an", "the", "of", "in", "on", "to", "for", "or", "and", "by", "with", "at", "is", "are", "be",
     "failure", "error", "issue", "bug", "risk", "problem", "fault", "mode", "defect",
@@ -185,7 +175,7 @@ def _aggregate_severity(values: Sequence[int], policy: str) -> int:
 
 
 def _canonicalize_prose_comparisons(text: str) -> str:
-    out = (text or "").translate(_UNICODE_OP_TRANSLATION).strip()
+    out = translate_math_unicode(text).strip()
     for pat, repl in _PROSE_CMP_SUBS:
         out = pat.sub(repl, out)
     return out
@@ -193,15 +183,11 @@ def _canonicalize_prose_comparisons(text: str) -> str:
 
 def _normalize_failure_mode_name(name: str) -> str:
     translated = _canonicalize_prose_comparisons(name)
-    cleaned = _STANDALONE_BANG_RE.sub(" ", translated.lower())
-    cleaned = _NON_DECIMAL_DOT_RE.sub(" ", cleaned)
-    cleaned = _NORM_NAME_RE.sub(" ", cleaned)
-    cleaned = _OP_TOKEN_RE.sub(r" \1 ", cleaned)
-    return _WS_RE.sub(" ", cleaned).strip()
+    return normalize_math_text(translated)
 
 
 def _extract_si_units(text: str) -> List[str]:
-    return _SI_UNIT_RE.findall(text or "")
+    return extract_case_sensitive_units(text)
 
 
 def _has_negation(text: str) -> bool:
@@ -212,13 +198,14 @@ def fmea_names_compatible(canonical_name: str, submitted_name: str) -> bool:
     """Return True if ``submitted_name`` plausibly describes the same failure mode as ``canonical_name``.
 
     Guards against silent semantic merges across:
-    - Signed/decimal numeric value mismatches extracted from raw text (e.g. ``"0.05 MW"`` vs
-      ``"0.5 MW"``, ``"-10 °C"`` vs ``"10 °C"``, ``"온도 > 10"`` vs ``"온도 > 100"``)
-    - Comparison operator or negation polarity inversions (while recognizing prose comparison
-      synonyms like ``over``/``above``/``exceeds`` -> ``>``, ``under``/``below`` -> ``<``,
-      ``at least`` -> ``>=``, ``at most`` -> ``<=``)
-    - Case-sensitive SI unit mismatches (e.g. ``"1 MW"`` vs ``"1 mW"``, ``"10 kB"`` vs ``"10 kb"``)
-    - Unrelated descriptions (e.g. ``"Data loss"`` vs ``"Display typo"``, ``"DB failure"`` vs ``"UI failure"``)
+    - Signed decimal, leading-dot (``.5`` vs ``5``), and scientific numeric mismatches
+      (``1e3`` vs ``1e6``, ``0.05`` vs ``0.5``, ``-10`` vs ``10``), including one-sided
+      numeric omissions
+    - Comparison operator or negation polarity inversions (canonicalizing prose comparison
+      synonyms like ``over``/``under``/``at least`` ONLY when followed by a number)
+    - Case-sensitive SI/physical unit mismatches (``MW`` vs ``mW``, ``MΩ`` vs ``mΩ``,
+      ``MWh`` vs ``mWh``, ``kB`` vs ``kb``, including Hangul-glued units)
+    - Unrelated descriptions (e.g. ``"Data loss"`` vs ``"Display typo"``)
     """
     raw_a_str = _canonicalize_prose_comparisons(canonical_name)
     raw_b_str = _canonicalize_prose_comparisons(submitted_name)
@@ -229,16 +216,30 @@ def fmea_names_compatible(canonical_name: str, submitted_name: str) -> bool:
     if not norm_a or not norm_b:
         return False
 
-    # 1. Signed decimal numeric guard extracted from RAW text BEFORE dot/minus stripping
-    #    ("출력 > 0.05 MW" != "출력 > 0.5 MW", "온도 > -10 °C" != "온도 > 10 °C")
-    nums_a = [float(x) for x in _SIGNED_NUM_RE.findall(raw_a_str)]
-    nums_b = [float(x) for x in _SIGNED_NUM_RE.findall(raw_b_str)]
-    if nums_a and nums_b and nums_a != nums_b:
-        return False
-
-    # 2. Comparison operator guard (including normalized prose synonyms: over->'>', at least->'>=')
+    # 1. Signed decimal / leading-dot / scientific numeric guard from RAW text
+    #    (".5" != "5", "1e3" != "1e6", "0.05" != "0.5", "-10" != "10").
+    #    When only ONE side has numbers, reject if that side carries a quantitative
+    #    threshold/measurement (comparison operator, unit, decimal, negative, or scientific)
+    #    while still allowing benign ordinal label drops like "Unreviewed Stage 2 escalation"
+    #    -> "Unreviewed escalation".
+    nums_a = extract_canonical_numbers(raw_a_str)
+    nums_b = extract_canonical_numbers(raw_b_str)
     cmp_a = _CMP_OP_RE.findall(norm_a)
     cmp_b = _CMP_OP_RE.findall(norm_b)
+    si_a = _extract_si_units(raw_a_str)
+    si_b = _extract_si_units(raw_b_str)
+    if nums_a and nums_b:
+        if nums_a != nums_b:
+            return False
+    elif nums_a or nums_b:
+        has_quant_context = bool(
+            cmp_a or cmp_b or si_a or si_b or "%" in raw_a_str or "%" in raw_b_str
+            or any(isinstance(n, str) or n < 0 or (n != int(n)) for n in (nums_a or nums_b))
+        )
+        if has_quant_context:
+            return False
+
+    # 2. Comparison operator guard (including numeric-context prose synonyms: over 200 -> > 200)
     if (cmp_a or cmp_b) and cmp_a != cmp_b:
         return False
 
@@ -246,9 +247,7 @@ def fmea_names_compatible(canonical_name: str, submitted_name: str) -> bool:
     if _has_negation(raw_a_str) != _has_negation(raw_b_str):
         return False
 
-    # 4. Case-sensitive SI unit guard ("MW" != "mW", "kB" != "kb", "Ms" != "ms", incl. Hangul-glued)
-    si_a = _extract_si_units(raw_a_str)
-    si_b = _extract_si_units(raw_b_str)
+    # 4. Case-sensitive SI/physical unit guard ("MW" != "mW", "MΩ" != "mΩ", "MWh" != "mWh", incl. Hangul-glued)
     if (si_a or si_b) and si_a != si_b:
         return False
 

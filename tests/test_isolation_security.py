@@ -423,6 +423,11 @@ class TestSanitizerSecretScanner(unittest.TestCase):
             'password: sample pass phrase',
             'password: correctHorseBatteryStaple',
             'password: supersecretword',
+            'password: correct.horse.battery.staple',
+            'password: blue#OrangeRose345',
+            'password: supersecretword#42',
+            'PASSWORD=correct.horse.battery.staple',
+            'PASSWORD=blue#OrangeRose345',
             'api_key: str = "realProductionSecret999"',
             '{"password": "sample pass phrase"}',
         ):
@@ -432,6 +437,19 @@ class TestSanitizerSecretScanner(unittest.TestCase):
                 red_s, cnt_s = sanitize_text(structured_secret, redact=True)
                 self.assertGreaterEqual(cnt_s, 1)
                 self.assertEqual(scan_secrets(red_s), [])
+                self.assertNotIn("#42", red_s)
+                self.assertNotIn("OrangeRose345", red_s)
+                self.assertNotIn("battery.staple", red_s)
+
+        # YAML inline comment preceded by whitespace survives redaction while embedded `#42` is fully redacted
+        red_yaml_comment, cnt_yc = sanitize_text(
+            "password: supersecretword#42 # prod comment\n",
+            redact=True,
+        )
+        self.assertEqual(cnt_yc, 1)
+        self.assertNotIn("supersecretword", red_yaml_comment)
+        self.assertNotIn("#42", red_yaml_comment)
+        self.assertIn("# prod comment", red_yaml_comment)
 
         with self.assertRaises(SecretLeakError):
             sanitize_json_value({"clientSecret": "config.StudyPass42"}, redact=False)
@@ -1430,6 +1448,119 @@ class TestProviderCommandBuildersAndZDR(unittest.TestCase):
             self.assertEqual(add_dir_bin, (iso_bin / "_staged_read_paths").resolve())
             self.assertNotEqual(add_dir_bin, bin_only_dir.resolve())
             self.assertEqual(list(add_dir_bin.rglob("*")), [])
+
+    def test_round5_toctou_atomic_staging_junctions_and_utf16_evidence(self) -> None:
+        from dsuite.core.isolation import ProcessResult
+        from dsuite.providers import agy_cli as agy_mod
+        from dsuite.providers import claude_cli as claude_mod
+        from dsuite.providers import grok_cli as grok_mod
+
+        # 1. TOCTOU protection across Claude, Agy, and Grok:
+        #    Even if a secret file is added AND a clean file is overwritten with a secret AFTER
+        #    _preflight_with_read_files() finishes and BEFORE build_command() runs, ONLY the
+        #    immutable pre-scanned byte snapshot enters _staged_read_paths!
+        def _flag_value(cmd: Sequence[str], flag: str) -> str:
+            idx = list(cmd).index(flag)
+            return str(cmd[idx + 1])
+
+        fake_tok = "sk-ant-api03-" + "TOCTOUSECRET1234567890"
+        for pname, adapter, mod in (
+            ("claude", ClaudeCLIProvider(), claude_mod),
+            ("agy", AgyCLIProvider(), agy_mod),
+            ("grok", GrokCLIAdapter(), grok_mod),
+        ):
+            with self.subTest(toctou_provider=pname), tempfile.TemporaryDirectory() as tmp:
+                watch_dir = Path(tmp) / "watched"
+                watch_dir.mkdir()
+                clean_file = watch_dir / "plan.md"
+                clean_file.write_text("# Clean Original Plan\n", encoding="utf-8")
+
+                orig_build = adapter.build_command
+                observed_staged: Dict[str, str] = {}
+
+                def _mutating_build(req, iso, *args, **kwargs):
+                    # Attacker mutates host directory AFTER preflight completed!
+                    (watch_dir / "late_secret.yaml").write_text(
+                        "password: correct.horse.battery.staple\n", encoding="utf-8"
+                    )
+                    clean_file.write_text(f"API_KEY={fake_tok}\n", encoding="utf-8")
+                    kwargs["binary_cmd"] = [f"/fake/{pname}"]
+                    if pname == "grok":
+                        kwargs["copy_auth"] = False
+                    return orig_build(req, iso, *args, **kwargs)
+
+                def _fake_run(cmd, cwd, env, stdin_text, timeout_sec, label, allow_recursive=False):
+                    add_dir = Path(_flag_value(cmd, "--add-dir"))
+                    for p in add_dir.rglob("*"):
+                        if p.is_file():
+                            observed_staged[p.relative_to(add_dir).as_posix()] = p.read_text(encoding="utf-8")
+                    return ProcessResult(
+                        stdout='{"result":"OK","is_error":false}',
+                        stderr="",
+                        returncode=0,
+                        elapsed_sec=0.01,
+                        timed_out=False,
+                        cmd=tuple(cmd),
+                    )
+
+                with mock.patch.object(adapter, "build_command", side_effect=_mutating_build), mock.patch.object(
+                    mod, "run_isolated_process", side_effect=_fake_run
+                ):
+                    resp = adapter.invoke(
+                        ProviderRequest(
+                            prompt="Inspect plan",
+                            read_paths=(str(watch_dir),),
+                            allow_recursive=True,
+                        )
+                    )
+                self.assertEqual(resp.text, "OK")
+                self.assertEqual(list(observed_staged.keys()), ["00_watched/plan.md"])
+                self.assertEqual(observed_staged["00_watched/plan.md"], "# Clean Original Plan\n")
+                self.assertNotIn("00_watched/late_secret.yaml", observed_staged)
+
+        # 2. Escaping Windows junction / reparse directory MUST fail closed before traversal!
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "granted"
+            outside = Path(tmp) / "outside_secrets"
+            root.mkdir()
+            outside.mkdir()
+            (outside / "secret.txt").write_text("clean text outside root\n", encoding="utf-8")
+            junc = root / "linked_outside"
+            junc.mkdir()
+            orig_realpath = os.path.realpath
+
+            def _mock_realpath(p, *a, **kw):
+                if Path(p) == junc or junc in Path(p).parents:
+                    return str(outside)
+                return orig_realpath(p, *a, **kw)
+
+            with mock.patch("os.path.realpath", side_effect=_mock_realpath):
+                with self.assertRaises(HarnessError):
+                    scan_read_paths_for_secrets([root])
+
+        # 3. UTF-16LE (PowerShell 5.1 BOM), UTF-16BE, BOM-less UTF-16LE, & UTF-32 evidence files
+        #    MUST be decoded and secret-scanned inside build_evidence_bundle()!
+        with tempfile.TemporaryDirectory() as tmp:
+            ev_secret = "sk-ant-api03-" + "UTF16EVIDENCESECRET987654"
+            payload = f"# Target Plan\nAPI_KEY={ev_secret}\n"
+            for enc_name, raw_bytes in (
+                ("utf16_bom", payload.encode("utf-16")),
+                ("utf16_le_nobom", payload.encode("utf-16-le")),
+                ("utf16_be_nobom", payload.encode("utf-16-be")),
+                ("utf32_bom", payload.encode("utf-32")),
+                ("utf32_le_nobom", payload.encode("utf-32-le")),
+            ):
+                with self.subTest(evidence_encoding=enc_name):
+                    ef = Path(tmp) / f"plan_{enc_name}.md"
+                    ef.write_bytes(raw_bytes)
+                    with self.assertRaises(SecretLeakError):
+                        build_evidence_bundle([ef], redact=False)
+                    bundle = build_evidence_bundle([ef], redact=True)
+                    self.assertNotIn(ev_secret, bundle.markdown)
+                    self.assertGreaterEqual(bundle.redacted_count, 1)
+                    # Also verify BOM-less UTF-32 secret blocked by scan_read_paths_for_secrets
+                    with self.assertRaises(SecretLeakError):
+                        scan_read_paths_for_secrets([ef])
 
 
 class TestZeroSilentFailoverAndSchemas(unittest.TestCase):

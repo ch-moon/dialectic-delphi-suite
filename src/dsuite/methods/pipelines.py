@@ -54,6 +54,45 @@ from dsuite.methods.quant_runners import run_fmea, run_premortem
 from dsuite.providers.base import ProviderAdapter
 
 
+def _canonical_fmea_row_signature(row: Any, *, label: str) -> tuple:
+    """Extract required canonical FMEA row fields for strict summary vs disk integrity verification."""
+    if not isinstance(row, Mapping):
+        raise HarnessError(f"Corrupted {label}: expected row object, got {type(row).__name__}.")
+    required = ("id", "failure_mode", "action_priority", "S", "O", "D", "rpn")
+    missing = [k for k in required if k not in row or row[k] is None]
+    if missing:
+        raise HarnessError(f"Corrupted {label}: row {row.get('id')!r} is missing required field(s): {missing}.")
+    return (
+        str(row["id"]),
+        str(row["failure_mode"]),
+        str(row["action_priority"]),
+        int(row["S"]),
+        int(row["O"]),
+        int(row["D"]),
+        int(row["rpn"]),
+        str(row.get("effect") or ""),
+        str(row.get("cause") or ""),
+    )
+
+
+def _assert_run_id_agreement(
+    stage1_run_id: Optional[str],
+    state_run_id: Optional[str],
+    *,
+    context: str,
+) -> str:
+    s1 = str(stage1_run_id or "").strip()
+    rs = str(state_run_id or "").strip()
+    if s1 and rs and s1 != rs:
+        raise HarnessError(
+            f"Run ID mismatch in {context}: Stage 1 manifest run_id ({s1!r}) != run_state.json run_id ({rs!r})."
+        )
+    run_id = s1 or rs
+    if not run_id:
+        raise HarnessError(f"Cannot resume {context}: run_id missing from Stage 1 state and run_state.json.")
+    return run_id
+
+
 def _safe_child_path(parent_dir: Path, filename: str) -> Path:
     """Constructs a strictly contained child path inside parent_dir (no path traversal)."""
     parent_resolved = parent_dir.expanduser().resolve()
@@ -115,6 +154,16 @@ def delphi_to_dialectic(
 
         validate_payload(saved_anchor, load_builtin_schema("anchor_schema.json")[1], label="Saved Anchor Lock")
 
+        s1_run_id = _assert_run_id_agreement(
+            saved_extract.get("run_id"),
+            existing_state.get("run_id"),
+            context=f"completed delphi-to-dialectic in {target_dir_candidate}",
+        )
+        if saved_manifest.get("run_id") and str(saved_manifest["run_id"]) != s1_run_id:
+            raise HarnessError(
+                f"Handoff manifest run_id ({saved_manifest['run_id']!r}) does not match run_id ({s1_run_id!r})."
+            )
+
         existing_gate = load_gate(target_dir_candidate, gate_id)
         if has_gate_enforcement(target_dir_candidate, gate_id):
             if existing_gate is None or existing_gate.get("status") != "approved":
@@ -122,7 +171,6 @@ def delphi_to_dialectic(
                     f"Gate integrity check failed on completed resume in {target_dir_candidate}: "
                     f"gate '{gate_id}' is missing or not approved."
                 )
-            s1_run_id = str(saved_extract.get("run_id") or existing_state.get("run_id") or "")
             s1_sha = hash_canonical_json({
                 "run_id": s1_run_id,
                 "topic": str(saved_extract.get("topic", "")),
@@ -173,9 +221,11 @@ def delphi_to_dialectic(
                 "(pre-Stage-1 durable state required for gated resume)."
             )
         stage1 = json.loads(extract_file_existing.read_text(encoding="utf-8"))
-        run_id = str(stage1.get("run_id") or (existing_state or {}).get("run_id") or "")
-        if not run_id:
-            raise HarnessError(f"Cannot resume delphi-to-dialectic in {target_dir}: run_id missing from Stage 1 state.")
+        run_id = _assert_run_id_agreement(
+            stage1.get("run_id"),
+            (existing_state or {}).get("run_id"),
+            context=f"delphi-to-dialectic in {target_dir}",
+        )
         src_dir = Path(stage1["source_delphi_run"]).expanduser().resolve()
         verdict_path = Path(stage1["source_verdict"]).expanduser().resolve()
         topic = str(stage1["topic"])
@@ -544,51 +594,82 @@ def premortem_to_fmea(
         except (OSError, json.JSONDecodeError) as exc:
             raise HarnessError(f"Corrupted pipeline artifacts in {pipe_dir_candidate}: {exc}") from exc
 
-        # Cross-verify pipeline_summary.json ap_counts, row count, and high-priority IDs against on-disk fmea_result.json (P1-04)!
+        # Cross-verify pipeline_summary.json ap_counts, required stage2_fmea object, EVERY row's
+        # canonical fields (id, failure_mode, action_priority, S, O, D, rpn, effect, cause), and
+        # high_priority_failure_modes against on-disk fmea_result.json (P1-04)!
         if not isinstance(saved_sum, Mapping) or not isinstance(saved_fmea, Mapping):
             raise HarnessError(f"Corrupted pipeline summary or FMEA result in {pipe_dir_candidate}.")
-        if saved_sum.get("fmea_ap_counts") != saved_fmea.get("ap_counts"):
-            raise HarnessError(
-                f"Pipeline summary integrity check failed on completed resume in {pipe_dir_candidate}: "
-                f"pipeline_summary.json fmea_ap_counts ({saved_sum.get('fmea_ap_counts')!r}) != "
-                f"stage2_fmea/fmea_result.json ap_counts ({saved_fmea.get('ap_counts')!r})."
-            )
         disk_rows = saved_fmea.get("rows")
         if not isinstance(disk_rows, list):
             raise HarnessError(f"Corrupted stage2_fmea/fmea_result.json (rows missing) in {pipe_dir_candidate}.")
-        disk_row_ids = [r.get("id") for r in disk_rows if isinstance(r, Mapping)]
-        disk_high_ids = [r.get("id") for r in disk_rows if isinstance(r, Mapping) and r.get("action_priority") == "H"]
+        disk_sigs = [
+            _canonical_fmea_row_signature(r, label="stage2_fmea/fmea_result.json")
+            for r in disk_rows
+        ]
+        recomputed_ap = {
+            "H": sum(1 for sig in disk_sigs if sig[2] == "H"),
+            "M": sum(1 for sig in disk_sigs if sig[2] == "M"),
+            "L": sum(1 for sig in disk_sigs if sig[2] == "L"),
+        }
+        if saved_fmea.get("ap_counts") != recomputed_ap:
+            raise HarnessError(
+                f"Corrupted stage2_fmea/fmea_result.json ap_counts ({saved_fmea.get('ap_counts')!r}) != "
+                f"recomputed counts ({recomputed_ap!r}) in {pipe_dir_candidate}."
+            )
+        if saved_sum.get("fmea_ap_counts") != recomputed_ap:
+            raise HarnessError(
+                f"Pipeline summary integrity check failed on completed resume in {pipe_dir_candidate}: "
+                f"pipeline_summary.json fmea_ap_counts ({saved_sum.get('fmea_ap_counts')!r}) != "
+                f"stage2_fmea/fmea_result.json ap_counts ({recomputed_ap!r})."
+            )
 
         sum_stage2 = saved_sum.get("stage2_fmea")
-        if isinstance(sum_stage2, Mapping):
-            if sum_stage2.get("ap_counts") != saved_fmea.get("ap_counts"):
-                raise HarnessError(
-                    f"Pipeline summary stage2_fmea ap_counts does not match on-disk fmea_result.json in {pipe_dir_candidate}."
-                )
-            sum_rows = sum_stage2.get("rows")
-            if not isinstance(sum_rows, list) or len(sum_rows) != len(disk_rows):
-                raise HarnessError(
-                    f"Pipeline summary stage2_fmea row count ({len(sum_rows) if isinstance(sum_rows, list) else None}) "
-                    f"does not match on-disk fmea_result.json ({len(disk_rows)}) in {pipe_dir_candidate}."
-                )
-            sum_row_ids = [r.get("id") for r in sum_rows if isinstance(r, Mapping)]
-            if sum_row_ids != disk_row_ids:
-                raise HarnessError(
-                    f"Pipeline summary stage2_fmea row IDs ({sum_row_ids!r}) do not match "
-                    f"on-disk fmea_result.json ({disk_row_ids!r}) in {pipe_dir_candidate}."
-                )
+        if not isinstance(sum_stage2, Mapping):
+            raise HarnessError(
+                f"Pipeline summary integrity check failed on completed resume in {pipe_dir_candidate}: "
+                "required 'stage2_fmea' object is missing or null."
+            )
+        if sum_stage2.get("ap_counts") != recomputed_ap:
+            raise HarnessError(
+                f"Pipeline summary stage2_fmea ap_counts does not match on-disk fmea_result.json in {pipe_dir_candidate}."
+            )
+        sum_rows = sum_stage2.get("rows")
+        if not isinstance(sum_rows, list):
+            raise HarnessError(
+                f"Pipeline summary stage2_fmea missing required 'rows' list in {pipe_dir_candidate}."
+            )
+        sum_sigs = [
+            _canonical_fmea_row_signature(r, label="pipeline_summary.json stage2_fmea.rows")
+            for r in sum_rows
+        ]
+        if sum_sigs != disk_sigs:
+            raise HarnessError(
+                f"Pipeline summary stage2_fmea rows do not match on-disk fmea_result.json "
+                f"(row fields, AP ratings, scores, or descriptions altered) in {pipe_dir_candidate}."
+            )
+
+        disk_high_sigs = [sig for sig in disk_sigs if sig[2] == "H"]
         sum_high = saved_sum.get("high_priority_failure_modes")
         if not isinstance(sum_high, list):
             raise HarnessError(f"Pipeline summary missing high_priority_failure_modes list in {pipe_dir_candidate}.")
-        sum_high_ids = [r.get("id") for r in sum_high if isinstance(r, Mapping)]
-        if sum_high_ids != disk_high_ids:
+        sum_high_sigs = [
+            _canonical_fmea_row_signature(r, label="pipeline_summary.json high_priority_failure_modes")
+            for r in sum_high
+        ]
+        if sum_high_sigs != disk_high_sigs:
             raise HarnessError(
-                f"Pipeline summary high_priority_failure_modes IDs ({sum_high_ids!r}) do not match "
-                f"on-disk fmea_result.json AP=H IDs ({disk_high_ids!r}) in {pipe_dir_candidate}."
+                f"Pipeline summary high_priority_failure_modes does not match on-disk fmea_result.json AP=H rows "
+                f"in {pipe_dir_candidate}."
             )
-        if existing_state.get("run_id") and saved_sum.get("run_id") and str(saved_sum["run_id"]) != str(existing_state["run_id"]):
+
+        s1_run_id = _assert_run_id_agreement(
+            saved_s1.get("run_id"),
+            existing_state.get("run_id"),
+            context=f"completed premortem-to-fmea in {pipe_dir_candidate}",
+        )
+        if saved_sum.get("run_id") and str(saved_sum["run_id"]) != s1_run_id:
             raise HarnessError(
-                f"Pipeline summary run_id ({saved_sum['run_id']!r}) does not match run_state.json ({existing_state['run_id']!r})."
+                f"Pipeline summary run_id ({saved_sum['run_id']!r}) does not match run_id ({s1_run_id!r})."
             )
 
         if has_gate_enforcement(pipe_dir_candidate, gate_id):
@@ -602,7 +683,6 @@ def premortem_to_fmea(
             ev_sha = saved_s1.get("evidence_sha256") or saved_pm.get("evidence_sha256")
             if not ev_path.is_file() or (ev_sha and hash_text(ev_path.read_text(encoding="utf-8")) != ev_sha):
                 raise HarnessError(f"Evidence integrity check failed on completed resume in {pipe_dir_candidate}.")
-            s1_run_id = str(saved_s1.get("run_id") or existing_state.get("run_id") or "")
             s1_sha = hash_canonical_json({
                 "run_id": s1_run_id,
                 "evidence_sha256": ev_sha,
@@ -653,9 +733,11 @@ def premortem_to_fmea(
             if stage1_manifest_file.is_file()
             else {}
         )
-        run_id = str(s1_meta.get("run_id") or (existing_state or {}).get("run_id") or "")
-        if not run_id:
-            raise HarnessError(f"Cannot resume premortem-to-fmea in {pipe_dir}: run_id missing from Stage 1 state.")
+        run_id = _assert_run_id_agreement(
+            s1_meta.get("run_id"),
+            (existing_state or {}).get("run_id"),
+            context=f"premortem-to-fmea in {pipe_dir}",
+        )
         saved_target_type = str(s1_meta.get("target_type") or pm_res.get("target_type") or "inline")
         saved_ev_path = Path(s1_meta.get("evidence_bundle_path") or (pm_dir / "evidence_bundle.md"))
         saved_ev_sha = s1_meta.get("evidence_sha256") or pm_res.get("evidence_sha256")

@@ -15,60 +15,21 @@ import re
 from collections import defaultdict, deque
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
+from dsuite.math_engines._units import normalize_math_text
+
 EdgeInput = Union[Tuple[str, str], Tuple[str, str, str], Sequence[str], Mapping[str, Any]]
 _SAFE_MERMAID_ID_RE = re.compile(r"[^A-Za-z0-9_]")
-_UNICODE_OP_TRANSLATION = str.maketrans({
-    "≤": "<=",
-    "≥": ">=",
-    "≠": "!=",
-    "＜": "<",
-    "＞": ">",
-    "＝": "=",
-    "−": "-",
-    "＋": "+",
-    "％": "%",
-})
-_CASE_SENSITIVE_SI_UNITS: frozenset[str] = frozenset({
-    "MW", "mW", "kW", "GW", "TW",
-    "kB", "kb", "MB", "Mb", "GB", "Gb", "TB", "Tb",
-    "Ms", "ms",
-    "MHz", "mHz", "kHz", "GHz",
-    "mA", "MA", "kA",
-    "mV", "MV", "kV",
-})
-# ASCII-letter boundaries preserve SI unit case EVEN when glued to digits OR Korean
-# postpositions (e.g. "출력을 1 MW로 제한" != "출력을 1 mW로 제한").
-_SI_UNIT_BOUNDARY_RE = re.compile(
-    r"(?<![A-Za-z])(MW|mW|kW|GW|TW|kB|kb|MB|Mb|GB|Gb|TB|Tb|Ms|ms|MHz|mHz|kHz|GHz|mA|MA|kA|mV|MV|kV)(?![A-Za-z])"
-)
-_STANDALONE_BANG_RE = re.compile(r"!(?!=)")
-_NON_DECIMAL_DOT_RE = re.compile(r"(?<!\d)\.(?!\d)|\.(?!\d)|(?<!\d)\.")
-_STRIP_LABEL_PUNCT_RE = re.compile(r"[^\w\s.<>=!+\-%]+", flags=re.UNICODE)
-_OP_TOKEN_RE = re.compile(r"(<=|>=|!=|==|[<>=+\-%])")
-_WS_RE = re.compile(r"\s+")
 
 
 def soda_normalize_label(label: str) -> str:
     """Normalize a SODA node label for cross-lens merging while preserving decimals, operators, and SI unit case.
 
-    Translates Unicode operators (``≤``->``<=``, ``≥``->``>=``, ``≠``->``!=``, etc.),
-    preserves decimal numbers (``0.05`` != ``0.5``), comparison/math operators
-    (``<=``, ``>=``, ``!=``, ``==``, ``<``, ``>``, ``=``, ``+``, ``-``, ``%``),
-    and exact case for short SI symbols even when glued to Korean postpositions
-    (``"출력을 1 MW로 제한"`` != ``"출력을 1 mW로 제한"``).
+    Delegates to ``normalize_math_text`` so Unicode operators (``≤``->``<=``, ``≥``->``>=``,
+    ``Ω``->``Ω``), signed/leading-dot/scientific numbers (``.5`` != ``5``, ``1e3`` != ``1e6``),
+    comparison/math operators, and exact case for SI/physical unit symbols (``MW`` != ``mW``,
+    ``MΩ`` != ``mΩ``, ``MWh`` != ``mWh``, even when glued to Korean postpositions) are preserved.
     """
-    translated = (label or "").translate(_UNICODE_OP_TRANSLATION).strip()
-    cleaned = _STANDALONE_BANG_RE.sub(" ", translated)
-    cleaned = _NON_DECIMAL_DOT_RE.sub(" ", cleaned)
-    cleaned = _STRIP_LABEL_PUNCT_RE.sub(" ", cleaned)
-    cleaned = _OP_TOKEN_RE.sub(r" \1 ", cleaned)
-    cleaned = _SI_UNIT_BOUNDARY_RE.sub(r" \1 ", cleaned)
-    tokens = [
-        tok if tok in _CASE_SENSITIVE_SI_UNITS else tok.lower()
-        for tok in _WS_RE.split(cleaned.strip())
-        if tok
-    ]
-    return " ".join(tokens)
+    return normalize_math_text(label)
 
 
 def _parse_edges(

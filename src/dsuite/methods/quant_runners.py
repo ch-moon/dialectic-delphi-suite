@@ -1865,12 +1865,17 @@ _AAR_PII_KEY_SUBSTRINGS: Tuple[str, ...] = (
     "decided_by",
 )
 
-# Matches Windows & POSIX absolute user-home paths INCLUDING spaces in usernames or subdirectories,
-# without consuming trailing prose conjunctions ("and", "or", etc.) or a second path root.
-_SEG_WIN = r"[^\s\\/\r\n\"'`,;)\]}>:]+(?:[ ](?!(?:and|or|to|from|in|on|at|with|for|the)\b)[^\s\\/\r\n\"'`,;)\]}>:]+){0,4}"
-_SEG_POSIX = r"[^\s/\\\r\n\"'`,;)\]}>:]+(?:[ ](?!(?:and|or|to|from|in|on|at|with|for|the)\b)[^\s/\\\r\n\"'`,;)\]}>:]+){0,4}"
-_LEAF_WIN = rf"(?:{_SEG_WIN}\.[A-Za-z0-9]{{1,10}}|[^\s\\/\r\n\"'`,;)\]}}>:]{{1,120}})"
-_LEAF_POSIX = rf"(?:{_SEG_POSIX}\.[A-Za-z0-9]{{1,10}}|[^\s/\\\r\n\"'`,;)\]}}>:]{{1,120}})"
+# Matches Windows & POSIX absolute user-home paths INCLUDING spaces in usernames or subdirectories
+# (including paths ending directly at a multi-word home directory with no trailing filename),
+# without consuming trailing prose conjunctions/verbs or a second path root.
+_PATH_STOPWORDS = (
+    r"and|or|to|from|in|on|at|with|for|the|is|are|was|were|has|have|had|by|as|of|but|not|"
+    r"that|this|failed|passed|completed|ran|exited|returned|when|where|while"
+)
+_SEG_WIN = rf"[^\s\\/\r\n\"'`,;)\]}}>:]+(?:[ ](?!(?:{_PATH_STOPWORDS})\b)[^\s\\/\r\n\"'`,;)\]}}>:]+){{0,4}}"
+_SEG_POSIX = rf"[^\s/\\\r\n\"'`,;)\]}}>:]+(?:[ ](?!(?:{_PATH_STOPWORDS})\b)[^\s/\\\r\n\"'`,;)\]}}>:]+){{0,4}}"
+_LEAF_WIN = rf"(?:{_SEG_WIN}\.[A-Za-z0-9]{{1,10}}|{_SEG_WIN})"
+_LEAF_POSIX = rf"(?:{_SEG_POSIX}\.[A-Za-z0-9]{{1,10}}|{_SEG_POSIX})"
 
 _HOME_PATH_RE = re.compile(
     rf"(?:[A-Za-z]:\\Users\\(?:{_SEG_WIN}\\)*{_LEAF_WIN}"
@@ -1878,6 +1883,10 @@ _HOME_PATH_RE = re.compile(
     rf"|/Users/(?:{_SEG_POSIX}/)*{_LEAF_POSIX}"
     rf"|/home/(?:{_SEG_POSIX}/)*{_LEAF_POSIX})",
     re.IGNORECASE,
+)
+
+_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}(?![A-Za-z0-9.\-])"
 )
 
 
@@ -1892,25 +1901,40 @@ def _is_pii_key(key: str) -> bool:
     return False
 
 
+def _scrub_pii_in_str(text: str) -> str:
+    scrubbed = _HOME_PATH_RE.sub("[REDACTED_PATH]", text)
+    scrubbed = _EMAIL_RE.sub("[REDACTED_EMAIL]", scrubbed)
+    return scrubbed
+
+
 def _scrub_home_paths_in_str(text: str) -> str:
-    return _HOME_PATH_RE.sub("[REDACTED_PATH]", text)
+    return _scrub_pii_in_str(text)
 
 
 def _strip_pii_recursive(obj: Any) -> Any:
-    """Recursively strips PII/path keys AND scrubs user-home paths in BOTH keys and values at ANY depth."""
+    """Recursively strips PII/path keys AND scrubs home paths + emails in BOTH keys and values at ANY depth.
+
+    Prevents silent value loss when two distinct paths/emails sanitize to the same key by
+    appending deterministic collision suffixes (`#2`, `#3`, ...).
+    """
     if isinstance(obj, Mapping):
         cleaned: Dict[str, Any] = {}
         for k, v in obj.items():
             ks = str(k)
             if _is_pii_key(ks):
                 continue
-            safe_k = _scrub_home_paths_in_str(ks)
+            safe_k = _scrub_pii_in_str(ks)
+            if safe_k in cleaned:
+                suffix = 2
+                while f"{safe_k}#{suffix}" in cleaned:
+                    suffix += 1
+                safe_k = f"{safe_k}#{suffix}"
             cleaned[safe_k] = _strip_pii_recursive(v)
         return cleaned
     if isinstance(obj, list):
         return [_strip_pii_recursive(item) for item in obj]
     if isinstance(obj, str):
-        return _scrub_home_paths_in_str(obj)
+        return _scrub_pii_in_str(obj)
     return obj
 
 

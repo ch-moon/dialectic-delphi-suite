@@ -2040,7 +2040,14 @@ class TestPreReleaseHardeningE2E(unittest.TestCase):
                 orig_rs["gates"]["stage1_to_stage2"].get("decision_hash"),
             )
 
-            for tamper_case in ("status_rejected", "bad_decision_hash", "gate_approved_false", "awaiting_gate"):
+            for tamper_case in (
+                "status_rejected",
+                "bad_decision_hash",
+                "gate_approved_false",
+                "awaiting_gate",
+                "latest_gate_status_pending",
+                "run_id_mismatch",
+            ):
                 tampered_rs = json.loads(json.dumps(orig_rs))
                 if tamper_case == "status_rejected":
                     tampered_rs["gates"]["stage1_to_stage2"]["status"] = "rejected"
@@ -2050,30 +2057,55 @@ class TestPreReleaseHardeningE2E(unittest.TestCase):
                     tampered_rs["gate_approved"] = False
                 elif tamper_case == "awaiting_gate":
                     tampered_rs["status"] = "awaiting_gate"
+                elif tamper_case == "latest_gate_status_pending":
+                    tampered_rs["latest_gate_status"] = "pending"
+                elif tamper_case == "run_id_mismatch":
+                    tampered_rs["run_id"] = "p2f_foreign_run_999"
                 rs_file.write_text(json.dumps(tampered_rs), encoding="utf-8")
                 with self.assertRaises(HarnessError, msg=f"Failed to reject run_state tamper: {tamper_case}"):
                     premortem_to_fmea(out_dir=gdir, resume=True, providers_override=provs)
 
-            # Restore run_state, complete Stage 2, then tamper pipeline_summary.json ap_counts AND row IDs -> fail closed!
+            # Restore run_state, complete Stage 2, then tamper pipeline_summary.json ap_counts,
+            # missing/null stage2_fmea, ID-only rows, AP rating changes, and descriptions -> fail closed!
             rs_file.write_text(json.dumps(orig_rs), encoding="utf-8")
             done = premortem_to_fmea(out_dir=gdir, resume=True, providers_override=provs)
             self.assertEqual(done["status"], "completed")
             sum_file = gdir / "pipeline_summary.json"
             orig_sum = json.loads(sum_file.read_text(encoding="utf-8"))
 
-            tampered_sum = json.loads(json.dumps(orig_sum))
-            tampered_sum["fmea_ap_counts"] = {"H": 99, "M": 0, "L": 0}
-            sum_file.write_text(json.dumps(tampered_sum), encoding="utf-8")
-            with self.assertRaises(HarnessError):
-                premortem_to_fmea(out_dir=gdir, resume=True, providers_override=provs)
-
-            # Tamper stage2_fmea row IDs while keeping fmea_ap_counts intact -> MUST still fail closed!
-            tampered_rows = json.loads(json.dumps(orig_sum))
-            if tampered_rows.get("stage2_fmea", {}).get("rows"):
-                tampered_rows["stage2_fmea"]["rows"][0]["id"] = "FM-TAMPERED"
-                sum_file.write_text(json.dumps(tampered_rows), encoding="utf-8")
-                with self.assertRaises(HarnessError):
+            for sum_case in (
+                "bad_ap_counts",
+                "tampered_row_id",
+                "missing_stage2_fmea",
+                "null_stage2_fmea",
+                "id_only_row",
+                "changed_row_ap",
+                "changed_row_text",
+            ):
+                tampered = json.loads(json.dumps(orig_sum))
+                if sum_case == "bad_ap_counts":
+                    tampered["fmea_ap_counts"] = {"H": 99, "M": 0, "L": 0}
+                elif sum_case == "tampered_row_id":
+                    tampered["stage2_fmea"]["rows"][0]["id"] = "FM-TAMPERED"
+                elif sum_case == "missing_stage2_fmea":
+                    tampered.pop("stage2_fmea", None)
+                elif sum_case == "null_stage2_fmea":
+                    tampered["stage2_fmea"] = None
+                elif sum_case == "id_only_row":
+                    tampered["stage2_fmea"]["rows"][0] = {"id": tampered["stage2_fmea"]["rows"][0]["id"]}
+                elif sum_case == "changed_row_ap":
+                    cur_ap = tampered["stage2_fmea"]["rows"][0]["action_priority"]
+                    tampered["stage2_fmea"]["rows"][0]["action_priority"] = "L" if cur_ap != "L" else "H"
+                elif sum_case == "changed_row_text":
+                    tampered["stage2_fmea"]["rows"][0]["failure_mode"] = "Altered summary text"
+                sum_file.write_text(json.dumps(tampered), encoding="utf-8")
+                with self.assertRaises(HarnessError, msg=f"Failed to reject summary tamper: {sum_case}"):
                     premortem_to_fmea(out_dir=gdir, resume=True, providers_override=provs)
+
+            # Restore clean summary -> idempotent resume succeeds
+            sum_file.write_text(json.dumps(orig_sum), encoding="utf-8")
+            resumed_clean = premortem_to_fmea(out_dir=gdir, resume=True, providers_override=provs)
+            self.assertTrue(resumed_clean.get("resumed_idempotent"))
 
             # 2. Multi-dimension RCF accumulation: cost extracted across ALL 4 records even when record D also has duration!
             md_ledger = root / "multidim_aar.jsonl"
@@ -2096,16 +2128,30 @@ class TestPreReleaseHardeningE2E(unittest.TestCase):
             self.assertFalse(rcf_dur["has_historical_baseline"])
             self.assertNotIn("rcf_adjusted_p80", rcf_dur)
 
-            # 3. AAR recursive nested PII keys, dict-key path scrubbing, & space-containing user-home paths
+            # 3. AAR recursive nested PII keys, email dict-keys, trailing multi-word home dirs, & key-collision preservation
             nested_prior = root / "nested_prior"
             nested_prior.mkdir()
             fake_mac_home = "/" + "Users" + "/alice"
             fake_linux_home = "/" + "home" + "/bob"
+            fake_posix_end_home = "/" + "Users" + "/Robin Smith"
+            fake_win_end_home = "C:\\" + "Users\\" + "John Smith"
             fake_win_space_path = "C:\\" + "Users\\" + "Robin Smith\\private\\work.txt"
+            fake_win_space_path2 = "C:\\" + "Users\\" + "Jane Doe\\private\\plan.txt"
             (nested_prior / "run_state.json").write_text(
                 json.dumps({
                     "status": "completed",
-                    "summary": f"Reviewed {fake_mac_home}/private/secret.md and {fake_win_space_path} cleanly",
+                    "summary": fake_posix_end_home,
+                    "metrics": {
+                        "homeWinOnly": fake_win_end_home,
+                        "byReviewer": {
+                            "robin.smith@example.invalid": 201,
+                            "jane.doe@example.invalid": 202,
+                        },
+                        "byPath": {
+                            fake_win_space_path: 301,
+                            fake_win_space_path2: 302,
+                        },
+                    },
                     "iterations": [
                         {
                             "iteration": 1,
@@ -2138,17 +2184,27 @@ class TestPreReleaseHardeningE2E(unittest.TestCase):
             for leaked_pii in (
                 "HiddenOperator77",
                 "hidden@example.invalid",
+                "robin.smith@example.invalid",
+                "jane.doe@example.invalid",
                 "SecretOsUser",
                 "SecretAcct",
                 "SecretOwner",
                 "Robin Smith",
+                "John Smith",
+                "Smith",
+                "Jane Doe",
                 "private\\work.txt",
                 fake_mac_home,
                 fake_linux_home,
             ):
                 self.assertNotIn(leaked_pii, aar_prompt, f"AAR leaked PII token: {leaked_pii}")
+            # Distinct path & email dict-keys MUST preserve both values via collision suffixes!
+            self.assertIn("[REDACTED_EMAIL]#2", aar_prompt)
+            self.assertIn("[REDACTED_PATH]#2", aar_prompt)
+            for kept_val in ("201", "202", "301", "302"):
+                self.assertIn(kept_val, aar_prompt)
 
-            # 4. FMEA mechanism-aware seed dedup preserves same failure title with distinct mechanisms (incl. SI case MW vs mW!)
+            # 4. FMEA mechanism-aware seed dedup preserves distinct mechanisms (incl. SI case MW/mW, MΩ/mΩ, MWh/mWh!)
             fmea_mech = run_fmea(
                 plan_text="Redundancy plan",
                 seed_failure_modes=[
@@ -2156,12 +2212,41 @@ class TestPreReleaseHardeningE2E(unittest.TestCase):
                     {"failure_mode": "Service outage", "mechanism": "BGP route leak"},
                     {"failure_mode": "Overload", "mechanism": "출력 1 MW 초과"},
                     {"failure_mode": "Overload", "mechanism": "출력 1 mW 초과"},
+                    {"failure_mode": "Impedance drift", "mechanism": "저항을 1 MΩ로 제한"},
+                    {"failure_mode": "Impedance drift", "mechanism": "저항을 1 mΩ로 제한"},
                 ],
                 providers=["claude"],
                 run_dir=root / "fmea_mech",
                 providers_override={"claude": MockProvider(name="claude")},
             )
-            self.assertEqual(len(fmea_mech["rows"]), 4)
+            self.assertEqual(len(fmea_mech["rows"]), 6)
+
+            # 4b. SODA E2E preserves distinct MΩ로 / mΩ로 nodes without creating a fake self-loop!
+            soda_si_mock = MockProvider(
+                name="claude",
+                responses={
+                    "lens_name": "engineering",
+                    "problem_statement": "Impedance bounds",
+                    "nodes": [
+                        {"id": "A", "label": "저항을 1 MΩ로 제한", "node_type": "cause"},
+                        {"id": "B", "label": "저항을 1 mΩ로 제한", "node_type": "goal"},
+                    ],
+                    "edges": [
+                        {"source": "A", "target": "B", "polarity": "+", "rationale": "distinct bounds", "confidence_level": "grounded_in_evidence"},
+                    ],
+                    "evidence_checked": ["ev"],
+                    "limitations": ["mock"],
+                    "wysiati": "none",
+                },
+            )
+            soda_si_res = run_soda(
+                problem="Impedance bounds",
+                providers=["claude"],
+                run_dir=root / "soda_si_omega",
+                providers_override={"claude": soda_si_mock},
+            )
+            self.assertEqual(len(soda_si_res["nodes"]), 2)
+            self.assertFalse(soda_si_res["analysis"]["has_feedback_loop"])
 
             # 5. AHP forward pass validation rejects swapped forward pairs!
             def _swapped_fwd_handler(req: ProviderRequest) -> Dict[str, Any]:
