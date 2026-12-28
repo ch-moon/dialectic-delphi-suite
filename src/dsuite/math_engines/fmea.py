@@ -8,6 +8,7 @@ masked by low-severity, higher-product annoyances.
 
 from __future__ import annotations
 
+import difflib
 import math
 import re
 import statistics
@@ -271,6 +272,50 @@ def fmea_names_compatible(canonical_name: str, submitted_name: str) -> bool:
     return overlap_ratio >= 0.5
 
 
+def fmea_matches_other_canonical(
+    fm_id: str,
+    submitted_name: str,
+    canonical_names: Optional[Mapping[str, str]],
+) -> Optional[str]:
+    """Return another canonical ID if ``submitted_name`` matches or swaps onto a different ID's standard name.
+
+    Prevents silent H->L misclassifications when an evaluator swaps rows across two similarly
+    phrased failure modes (e.g. ``복구에 3일 소요`` vs ``복구에 3시간 소요``, ``30분`` vs ``30초``,
+    ``billion`` vs ``million``, ``primary`` vs ``replica``).
+    """
+    if not canonical_names or fm_id not in canonical_names or not submitted_name:
+        return None
+    own_canon = str(canonical_names[fm_id]).strip()
+    own_norm = _normalize_failure_mode_name(own_canon)
+    sub_norm = _normalize_failure_mode_name(submitted_name)
+    if not sub_norm or sub_norm == own_norm:
+        return None
+
+    own_toks = {t for t in own_norm.split(" ") if t}
+    sub_toks = {t for t in sub_norm.split(" ") if t}
+    own_sim = difflib.SequenceMatcher(None, sub_norm, own_norm).ratio()
+
+    for other_id, other_raw in canonical_names.items():
+        if other_id == fm_id:
+            continue
+        other_canon = str(other_raw).strip()
+        other_norm = _normalize_failure_mode_name(other_canon)
+        if not other_norm or other_norm == own_norm:
+            continue
+        if sub_norm == other_norm:
+            return other_id
+        if fmea_names_compatible(other_canon, submitted_name):
+            other_toks = {t for t in other_norm.split(" ") if t}
+            other_only = other_toks - own_toks
+            own_only = own_toks - other_toks
+            if other_only and (sub_toks & other_only) and not (sub_toks & own_only):
+                return other_id
+            other_sim = difflib.SequenceMatcher(None, sub_norm, other_norm).ratio()
+            if other_sim > own_sim + 1e-9:
+                return other_id
+    return None
+
+
 def _extract_evaluator_id(row: Mapping[str, Any]) -> Optional[str]:
     for key in ("evaluator_id", "expert_id", "expert", "provider"):
         val = row.get(key)
@@ -336,6 +381,13 @@ def fmea_aggregate_ratings(
                 )
 
         if strict_names and canon_name and raw_fm_name:
+            swapped_id = fmea_matches_other_canonical(fm_id, raw_fm_name, canonical_names)
+            if swapped_id is not None:
+                raise ValueError(
+                    f"Failure mode ID {fm_id!r} description {raw_fm_name!r} matches different "
+                    f"canonical ID {swapped_id!r} ({canonical_names[swapped_id]!r}) instead of "
+                    f"{fm_id!r} ({canon_name!r}); refusing swapped row."
+                )
             if not fmea_names_compatible(canon_name, raw_fm_name):
                 raise ValueError(
                     f"Failure mode ID {fm_id!r} description mismatch: "

@@ -631,6 +631,23 @@ def _render_ngt(data: Dict[str, Any]) -> str:
             f"<tr><td>#{idx + 1}</td><td><strong>{_esc(cand)}</strong></td><td>{_esc(borda.get(cand, 0))}</td>"
             f'<td><div class="bar-track"><div class="bar-fill" style="width:{pct:.1f}%"></div></div></td></tr>'
         )
+    dedup = data.get("dedup", {}) if isinstance(data.get("dedup"), dict) else {}
+    merged_dups = dedup.get("merged_duplicates", []) if isinstance(dedup.get("merged_duplicates"), list) else []
+    merged_section = ""
+    if merged_dups:
+        dup_rows = "".join(
+            f"<tr><td>{_esc(m.get('dropped', ''))}</td>"
+            f"<td><strong>{_esc(m.get('kept', ''))}</strong></td>"
+            f"<td>{_esc(m.get('similarity', ''))}</td></tr>"
+            for m in merged_dups
+            if isinstance(m, dict)
+        )
+        if dup_rows:
+            merged_section = (
+                '<div class="card"><h2>Merged Duplicates</h2>'
+                "<table><thead><tr><th>Dropped (Merged)</th><th>Kept Candidate</th><th>Similarity</th></tr></thead>"
+                f"<tbody>{dup_rows}</tbody></table></div>"
+            )
     return (
         '<div class="grid">'
         f'<div class="card"><div class="kpi-label">Top Ranked</div><div class="kpi-value">{_esc(ranking[0] if ranking else "-")}</div></div>'
@@ -640,6 +657,7 @@ def _render_ngt(data: Dict[str, Any]) -> str:
         '<div class="card"><h2>NGT Borda Ranking</h2>'
         "<table><thead><tr><th>Rank</th><th>Candidate</th><th>Borda Score</th><th>Relative</th></tr></thead>"
         f"<tbody>{''.join(rows)}</tbody></table></div>"
+        f"{merged_section}"
     )
 
 

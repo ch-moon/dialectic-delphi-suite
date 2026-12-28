@@ -2372,6 +2372,51 @@ class TestPreReleaseHardeningE2E(unittest.TestCase):
             self.assertIn("Delphi Note B", ctx_r8_b)
             self.assertNotIn("Delphi Note A", ctx_r8_b)
 
+            # 1g. B-2 (preserve user & binary files in stage2_fmea/ + clean run_meta.json paths) &
+            #     B-3 (reject changed plan.md / different --delphi-run into existing gated --out-dir with 0 calls) &
+            #     P2 CRLF note resume compatibility!
+            b2_plan = root / "b2_plan.md"
+            b2_plan.write_text("# Plan v1\nInitial cutover design.\n", encoding="utf-8")
+            b2_dir = root / "b2_b3_dir"
+            b2_spy = MockProvider(name="claude", family="anthropic")
+            b2_provs = {"claude": b2_spy}
+            premortem_to_fmea(target_path=b2_plan, out_dir=b2_dir, providers=["claude"], gate=True, providers_override=b2_provs)
+            _approve_gate_r6(b2_dir, "stage1_to_stage2", decided_by="op-a", note="CRLF Line 1\r\nCRLF Line 2")
+            premortem_to_fmea(out_dir=b2_dir, resume=True, providers_override=b2_provs)
+            # Idempotent resume with CRLF note succeeds!
+            self.assertTrue(premortem_to_fmea(out_dir=b2_dir, resume=True, providers_override=b2_provs).get("resumed_idempotent"))
+            # Place user files & binary blobs in stage2_fmea/, re-approve & resume -> MUST survive untouched!
+            (b2_dir / "stage2_fmea" / "review_notes.md").write_text("User notes\n", encoding="utf-8")
+            (b2_dir / "stage2_fmea" / "diagram.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\xff")
+            (b2_dir / "stage2_fmea" / ".DS_Store").write_bytes(b"\x00\x00\x00\x01Bud1\xff")
+            _approve_gate_r6(b2_dir, "stage1_to_stage2", decided_by="op-b", note="Reapproved B")
+            premortem_to_fmea(out_dir=b2_dir, resume=True, providers_override=b2_provs)
+            self.assertEqual((b2_dir / "stage2_fmea" / "review_notes.md").read_text(encoding="utf-8"), "User notes\n")
+            self.assertEqual((b2_dir / "stage2_fmea" / "diagram.png").read_bytes(), b"\x89PNG\r\n\x1a\n\x00\xff")
+            self.assertEqual((b2_dir / "stage2_fmea" / ".DS_Store").read_bytes(), b"\x00\x00\x00\x01Bud1\xff")
+            self.assertNotIn(".stage2_", (b2_dir / "stage2_fmea" / "run_meta.json").read_text(encoding="utf-8"))
+            # Modify b2_plan.md -> v2 and re-run with same --out-dir -> MUST fail closed with 0 provider calls!
+            calls_before_v2 = len(b2_spy.calls)
+            b2_plan.write_text("# Plan v2\nRewritten architecture.\n", encoding="utf-8")
+            with self.assertRaises(HarnessError) as b3_ctx:
+                premortem_to_fmea(target_path=b2_plan, out_dir=b2_dir, providers=["claude"], gate=True, providers_override=b2_provs)
+            self.assertIn("--out-dir", str(b3_ctx.exception))
+            self.assertEqual(len(b2_spy.calls), calls_before_v2)
+
+            # Delphi-to-dialectic: CRLF note resume succeeds AND different --delphi-run fails closed!
+            _approve_gate_r6(d_out_r8, "stage1_to_stage2", decided_by="op-crlf", note="D1\r\nD2")
+            delphi_to_dialectic(out_dir=d_out_r8, resume=True)
+            self.assertTrue(delphi_to_dialectic(out_dir=d_out_r8, resume=True).get("resumed_idempotent"))
+            d_src_other = root / "delphi_ctx_src_v2"
+            d_src_other.mkdir()
+            (d_src_other / "consensus_verdict.json").write_text(
+                json.dumps(_synth_r8(_load_bs_r8("delphi_verdict_schema.json")[1])),
+                encoding="utf-8",
+            )
+            with self.assertRaises(HarnessError) as b3_d_ctx:
+                delphi_to_dialectic(d_src_other, out_dir=d_out_r8, gate=True)
+            self.assertIn("--out-dir", str(b3_d_ctx.exception))
+
             # 2. Multi-dimension RCF accumulation: cost extracted across ALL 4 records even when record D also has duration!
             md_ledger = root / "multidim_aar.jsonl"
             append_aar_record({"topic": "A", "planned_cost": 100.0, "actual_cost": 100.0}, ledger_path=md_ledger)
@@ -2413,6 +2458,10 @@ class TestPreReleaseHardeningE2E(unittest.TestCase):
             fake_win_jr = "C:\\" + "Users\\" + "Smith, Jr.\\Documents\\work.txt."
             fake_win_trail_apos = "C:\\" + "Users\\" + "James'\\Documents\\work.txt."
             fake_win_nested_apos = "C:\\" + "Users\\" + "Robin (O'Connor)\\Documents\\file (1).txt."
+            fake_wsl_unc = "\\\\" + "wsl.localhost\\Ubuntu\\home\\홍길동\\work\\plan.md."
+            fake_smb_unc = "\\\\" + "fileserver\\Users\\홍길동\\docs\\secret.txt."
+            fake_py_escaped = "File 'C:\\\\" + "Users\\\\홍길동\\\\work\\\\app.py', line 1"
+            fake_stopword_dir = "C:\\" + "Users\\" + "Kim In Soo\\a.txt"
             (nested_prior / "run_state.json").write_text(
                 json.dumps({
                     "status": "completed",
@@ -2429,6 +2478,10 @@ class TestPreReleaseHardeningE2E(unittest.TestCase):
                         "winJr": f"File: {fake_win_jr}",
                         "winTrailApos": f"File: {fake_win_trail_apos}",
                         "winNestedApos": f"File: {fake_win_nested_apos}",
+                        "wslUnc": fake_wsl_unc,
+                        "smbUnc": fake_smb_unc,
+                        "pyEscaped": fake_py_escaped,
+                        "stopwordDir": fake_stopword_dir,
                         "koreanEmail": "robin.smith@example.invalid의 검토 완료",
                         "byReviewer": {
                             "robin.smith@example.invalid.": 201,
@@ -2487,7 +2540,10 @@ class TestPreReleaseHardeningE2E(unittest.TestCase):
                 "Admin",
                 "Dr. Smith",
                 "홍.길동",
+                "홍길동",
                 "길동",
+                "Kim In Soo",
+                "In Soo",
                 "Jr.",
                 "James'",
                 "file (1).txt",
@@ -2562,6 +2618,64 @@ class TestPreReleaseHardeningE2E(unittest.TestCase):
                         run_dir=root / f"fmea_period_swap_{idx_p}",
                         providers_override={"codex": bad_eval},
                     )
+
+            # 4a-bis (B-5): FMEA runner rejects cross-ID row swaps (e.g. 3일 vs 3시간, primary vs replica)!
+            def _swap_row_handler(req: ProviderRequest) -> Dict[str, Any]:
+                return {
+                    "evaluator_id": "codex",
+                    "system_or_plan": "Swap check",
+                    "failure_modes": [
+                        {"id": "FM-01", "failure_mode": "복구에 3시간 소요", "effect": "e", "cause": "c", "S": 2, "O": 1, "D": 1, "recommended_action": "a", "confidence_level": "assumption"},
+                        {"id": "FM-02", "failure_mode": "복구에 3일 소요", "effect": "e", "cause": "c", "S": 9, "O": 4, "D": 7, "recommended_action": "a", "confidence_level": "assumption"},
+                    ],
+                    "evidence_checked": ["ev"],
+                    "limitations": ["mock"],
+                    "wysiati": "none",
+                }
+            with self.assertRaises(HarnessError):
+                run_fmea(
+                    plan_text="Swap check",
+                    seed_failure_modes=[{"failure_mode": "복구에 3일 소요"}, {"failure_mode": "복구에 3시간 소요"}],
+                    providers=["codex"],
+                    run_dir=root / "fmea_cross_id_swap",
+                    providers_override={"codex": MockProvider(name="codex", handler=_swap_row_handler)},
+                )
+
+            # 4a-ter (B-4): NGT report (md & html) discloses merged duplicates!
+            def _ngt_dup_handler(req: ProviderRequest) -> Dict[str, Any]:
+                base = {"evidence_checked": ["ev"], "limitations": ["mock"], "wysiati": "none"}
+                if req.extra_metadata.get("phase") == "ideation":
+                    prov_i = req.extra_metadata.get("provider")
+                    if prov_i == "claude":
+                        return {**base, "participant_id": prov_i, "phase": "ideation", "ideas": [
+                            {"title": "Add a caching layer", "description": "fast", "confidence_level": "assumption"},
+                            {"title": "Enable read caching in gateway", "description": "on", "confidence_level": "assumption"},
+                        ]}
+                    return {**base, "participant_id": prov_i, "phase": "ideation", "ideas": [
+                        {"title": "Add caching layer!", "description": "fast", "confidence_level": "assumption"},
+                        {"title": "Disable read caching in gateway", "description": "off", "confidence_level": "assumption"},
+                    ]}
+                return {
+                    **base,
+                    "participant_id": req.extra_metadata.get("participant_id", "p"),
+                    "phase": "ballot",
+                    "ranked_ballot": list(req.extra_metadata.get("candidates", [])),
+                }
+            ngt_disc_dir = root / "ngt_disclosure"
+            ngt_disc_res = run_ngt(
+                topic="Caching policy",
+                providers=["claude", "codex"],
+                run_dir=ngt_disc_dir,
+                providers_override={
+                    "claude": MockProvider(name="claude", handler=_ngt_dup_handler),
+                    "codex": MockProvider(name="codex", handler=_ngt_dup_handler),
+                },
+            )
+            self.assertEqual(ngt_disc_res["dedup"]["unique_count"], 3)
+            self.assertIn("## Merged Duplicates", (ngt_disc_dir / "ngt_report.md").read_text(encoding="utf-8"))
+            self.assertIn("Add caching layer!", (ngt_disc_dir / "ngt_report.md").read_text(encoding="utf-8"))
+            self.assertIn("Merged Duplicates", (ngt_disc_dir / "report.html").read_text(encoding="utf-8"))
+            self.assertIn("Add caching layer!", (ngt_disc_dir / "report.html").read_text(encoding="utf-8"))
 
             # 4b. SODA E2E preserves distinct MΩ로 / mΩ로 nodes without creating a fake self-loop!
             soda_si_mock = MockProvider(

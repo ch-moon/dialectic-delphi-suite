@@ -251,9 +251,11 @@ MODEL_CATALOG: Dict[str, ModelSpec] = {
 }
 
 _NO_ZDR_PREFIXES: Tuple[str, ...] = (
-    "claude-fable-5-2",
-    "fable-5-2",
+    "claude-fable",
+    "fable-",
+    "fable_",
 )
+_NO_ZDR_EXACT = frozenset({"fable"})
 
 
 def get_model_zdr_status(model_id: str) -> str:
@@ -266,7 +268,7 @@ def get_model_zdr_status(model_id: str) -> str:
         return spec.zdr_status
     if "(no zdr)" in normalized or "no-zdr" in normalized or "no_zdr" in normalized:
         return "no_zdr"
-    if any(normalized.startswith(prefix) for prefix in _NO_ZDR_PREFIXES):
+    if normalized in _NO_ZDR_EXACT or any(normalized.startswith(prefix) for prefix in _NO_ZDR_PREFIXES):
         return "no_zdr"
     return "unknown"
 

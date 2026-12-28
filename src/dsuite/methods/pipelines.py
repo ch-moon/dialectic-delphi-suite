@@ -22,6 +22,7 @@ Hardened guarantees:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -62,17 +63,128 @@ _OPERATOR_NOTE_HEADING = "## Operator Gate Approval Note"
 _OPERATOR_NOTE_SECTION_RE = re.compile(r"\n*## Operator Gate Approval Note[ \t]*\r?\n[\s\S]*$")
 
 
+def _norm_note(val: Any) -> str:
+    """Normalize gate note line endings (CRLF/CR -> LF) so Windows CRLF notes match cleanly."""
+    if val is None:
+        return ""
+    return str(val).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _hash_file_bytes(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise HarnessError(f"Failed to read input file {path}: {exc}") from exc
+
+
+def _assert_delphi_input_unchanged(
+    extract_data: Mapping[str, Any],
+    delphi_run_dir: Path | str,
+    target_dir: Path,
+) -> None:
+    """Fail closed (0 calls) if caller passes a different --delphi-run or modified verdict into an existing gated run."""
+    new_src = Path(delphi_run_dir).expanduser().resolve()
+    new_verdict_path = new_src / "consensus_verdict.json"
+    if not new_verdict_path.is_file():
+        raise HarnessError(
+            f"Delphi consensus_verdict.json not found in {new_src}. "
+            "Specify a new --out-dir to run delphi-to-dialectic on a different input."
+        )
+    new_sha = _hash_file_bytes(new_verdict_path)
+    saved_src_raw = extract_data.get("source_delphi_run")
+    saved_src = Path(str(saved_src_raw)).expanduser().resolve() if saved_src_raw else None
+    saved_sha = extract_data.get("source_verdict_sha256")
+    if saved_src is not None and new_src != saved_src:
+        raise HarnessError(
+            f"Input changed for existing delphi-to-dialectic run directory {target_dir}: "
+            f"--delphi-run '{new_src}' differs from Stage 1 source '{saved_src}'. "
+            "Refusing to reuse stale Stage 1 / approval; specify a new --out-dir for the new input."
+        )
+    if isinstance(saved_sha, str) and saved_sha:
+        if new_sha != saved_sha:
+            raise HarnessError(
+                f"Input changed for existing delphi-to-dialectic run directory {target_dir}: "
+                f"consensus_verdict.json changed since Stage 1 ({new_sha[:12]} != {saved_sha[:12]}). "
+                "Refusing to reuse stale Stage 1 / approval; specify a new --out-dir for the updated input."
+            )
+    else:
+        try:
+            new_verdict = json.loads(new_verdict_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise HarnessError(f"Corrupted consensus_verdict.json at {new_verdict_path}: {exc}") from exc
+        if new_verdict != extract_data.get("verdict"):
+            raise HarnessError(
+                f"Input changed for existing delphi-to-dialectic run directory {target_dir}: "
+                "consensus_verdict.json differs from Stage 1 snapshot. "
+                "Specify a new --out-dir for the updated input."
+            )
+
+
+def _assert_premortem_input_unchanged(
+    s1_meta: Mapping[str, Any],
+    target_path: Optional[Path | str],
+    plan_text: Optional[str],
+    pipe_dir: Path,
+) -> None:
+    """Fail closed (0 provider calls) if caller passes a changed plan/file into an existing gated run."""
+    if target_path is None and plan_text is None:
+        return
+    saved_type = str(s1_meta.get("target_type") or "")
+    saved_sha = s1_meta.get("source_input_sha256")
+    if target_path is not None:
+        new_tp = Path(target_path).expanduser().resolve()
+        if not new_tp.is_file():
+            raise HarnessError(f"Target file not found: {new_tp}")
+        if saved_type and saved_type != "file":
+            raise HarnessError(
+                f"Input changed for existing premortem-to-fmea run directory {pipe_dir}: "
+                f"Stage 1 used {saved_type!r} input, but caller passed file '{new_tp}'. "
+                "Refusing to reuse stale Stage 1 / approval; specify a new --out-dir for the new input."
+            )
+        new_sha = _hash_file_bytes(new_tp)
+        saved_tp_raw = s1_meta.get("target_path")
+        saved_tp = Path(str(saved_tp_raw)).expanduser().resolve() if saved_tp_raw else None
+        if isinstance(saved_sha, str) and saved_sha:
+            if new_sha != saved_sha:
+                raise HarnessError(
+                    f"Input changed for existing premortem-to-fmea run directory {pipe_dir}: "
+                    f"target file '{new_tp.name}' content changed since Stage 1 ({new_sha[:12]} != {saved_sha[:12]}). "
+                    "Refusing to reuse stale Stage 1 / approval; specify a new --out-dir for the updated plan."
+                )
+        elif saved_tp is not None and new_tp != saved_tp:
+            raise HarnessError(
+                f"Input changed for existing premortem-to-fmea run directory {pipe_dir}: "
+                f"target path '{new_tp}' differs from Stage 1 '{saved_tp}'. "
+                "Specify a new --out-dir for the new plan."
+            )
+    elif plan_text is not None:
+        if saved_type and saved_type != "inline":
+            raise HarnessError(
+                f"Input changed for existing premortem-to-fmea run directory {pipe_dir}: "
+                f"Stage 1 used {saved_type!r} input, but caller passed inline plan text. "
+                "Refusing to reuse stale Stage 1 / approval; specify a new --out-dir for the new input."
+            )
+        new_sha = hashlib.sha256(str(plan_text).encode("utf-8")).hexdigest()
+        if isinstance(saved_sha, str) and saved_sha and new_sha != saved_sha:
+            raise HarnessError(
+                f"Input changed for existing premortem-to-fmea run directory {pipe_dir}: "
+                f"inline plan text changed since Stage 1 ({new_sha[:12]} != {saved_sha[:12]}). "
+                "Refusing to reuse stale Stage 1 / approval; specify a new --out-dir for the updated plan."
+            )
+
+
 def _upsert_operator_gate_note_section(context_text: str, gate_note: Optional[str]) -> str:
     """Replace or remove the trailing Operator Gate Approval Note section idempotently."""
-    base = _OPERATOR_NOTE_SECTION_RE.sub("", context_text).rstrip()
-    note_s = "" if gate_note is None else str(gate_note).strip()
+    base = _OPERATOR_NOTE_SECTION_RE.sub("", _norm_note(context_text)).rstrip()
+    note_s = _norm_note(gate_note).strip()
     if note_s:
         return f"{base}\n\n{_OPERATOR_NOTE_HEADING}\n\n{note_s}\n"
     return f"{base}\n"
 
 
 def _extract_operator_gate_note_section(context_text: str) -> str:
-    m = _OPERATOR_NOTE_SECTION_RE.search(context_text)
+    norm_ctx = _norm_note(context_text)
+    m = _OPERATOR_NOTE_SECTION_RE.search(norm_ctx)
     if not m:
         return ""
     body = m.group(0)
@@ -80,6 +192,20 @@ def _extract_operator_gate_note_section(context_text: str) -> str:
     if idx == -1:
         return ""
     return body[idx + len(_OPERATOR_NOTE_HEADING) :].strip()
+
+
+def _rewrite_stage_text(text: str, stage_dir: Path, target_dir: Path) -> str:
+    """Rewrite plain, POSIX, and JSON-escaped staging directory paths back to target_dir."""
+    out = text
+    pairs = (
+        (json.dumps(str(stage_dir))[1:-1], json.dumps(str(target_dir))[1:-1]),
+        (str(stage_dir), str(target_dir)),
+        (stage_dir.as_posix(), target_dir.as_posix()),
+    )
+    for src_s, dst_s in pairs:
+        if src_s and src_s in out:
+            out = out.replace(src_s, dst_s)
+    return out
 
 
 def _rewrite_stage_paths(obj: Any, stage_dir: Path, target_dir: Path) -> Any:
@@ -291,6 +417,18 @@ def delphi_to_dialectic(
     if target_dir_candidate and target_dir_candidate.is_dir():
         with run_dir_lock(target_dir_candidate):
             existing_state = load_run_state_strict(target_dir_candidate)
+            cand_extract_check = target_dir_candidate / "stage1_delphi_extract.json"
+            if (
+                delphi_run_dir is not None
+                and cand_extract_check.is_file()
+                and (resume or has_gate_enforcement(target_dir_candidate, gate_id))
+            ):
+                try:
+                    existing_extract_meta = json.loads(cand_extract_check.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as exc:
+                    raise HarnessError(f"Corrupted stage1_delphi_extract.json in {target_dir_candidate}: {exc}") from exc
+                if isinstance(existing_extract_meta, Mapping):
+                    _assert_delphi_input_unchanged(existing_extract_meta, delphi_run_dir, target_dir_candidate)
             # Idempotent resume when already completed — re-verify gate state & Stage 2 artifact integrity!
             if resume and existing_state and existing_state.get("status") == "completed":
                 anchor_file = _safe_child_path(target_dir_candidate, "00_anchor_lock.json")
@@ -363,8 +501,8 @@ def delphi_to_dialectic(
                             f"Approval attribution mismatch in {target_dir_candidate}: "
                             f"handoff_manifest gate_approved ({saved_manifest.get('gate_approved')!r}) != {gate_id!r}."
                         )
-                    exp_note_norm = "" if existing_gate.get("note") is None else str(existing_gate.get("note"))
-                    man_note_norm = "" if saved_manifest.get("gate_note") is None else str(saved_manifest.get("gate_note"))
+                    exp_note_norm = _norm_note(existing_gate.get("note"))
+                    man_note_norm = _norm_note(saved_manifest.get("gate_note"))
                     if man_note_norm != exp_note_norm:
                         raise HarnessError(
                             f"Approval attribution mismatch in {target_dir_candidate}: "
@@ -485,6 +623,7 @@ def delphi_to_dialectic(
             "topic": topic,
             "source_delphi_run": str(src_dir),
             "source_verdict": str(verdict_path),
+            "source_verdict_sha256": _hash_file_bytes(verdict_path),
             "context_brief": str(context_path),
             "goal_override": clean_goal_override,
             "persona_override": clean_persona_override,
@@ -815,6 +954,18 @@ def premortem_to_fmea(
     if pipe_dir_candidate and pipe_dir_candidate.is_dir():
         with run_dir_lock(pipe_dir_candidate):
             existing_state = load_run_state_strict(pipe_dir_candidate)
+            cand_s1_manifest = pipe_dir_candidate / "stage1_manifest.json"
+            if (
+                (target_path is not None or plan_text is not None)
+                and cand_s1_manifest.is_file()
+                and (resume or has_gate_enforcement(pipe_dir_candidate, gate_id))
+            ):
+                try:
+                    existing_s1_meta = json.loads(cand_s1_manifest.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as exc:
+                    raise HarnessError(f"Corrupted stage1_manifest.json in {pipe_dir_candidate}: {exc}") from exc
+                if isinstance(existing_s1_meta, Mapping):
+                    _assert_premortem_input_unchanged(existing_s1_meta, target_path, plan_text, pipe_dir_candidate)
             # Idempotent resume if pipeline already completed cleanly — re-verify gate & Stage 2 artifacts!
             if resume and existing_state and existing_state.get("status") == "completed":
                 sum_file = _safe_child_path(pipe_dir_candidate, "pipeline_summary.json")
@@ -968,10 +1119,10 @@ def premortem_to_fmea(
                             f"Approval attribution mismatch in run_state.json for {pipe_dir_candidate}: "
                             f"recorded Stage 2 decision_hash ({rs_saved_dec_hash!r}) != current gate ({current_dec_hash!r})."
                         )
-                    exp_note_norm = "" if existing_gate.get("note") is None else str(existing_gate.get("note"))
+                    exp_note_norm = _norm_note(existing_gate.get("note"))
                     saved_gate_obj = saved_sum.get("gate")
                     if isinstance(saved_gate_obj, Mapping):
-                        saved_gate_note = "" if saved_gate_obj.get("note") is None else str(saved_gate_obj.get("note"))
+                        saved_gate_note = _norm_note(saved_gate_obj.get("note"))
                         if (
                             saved_gate_obj.get("gate_id") != gate_id
                             or saved_gate_obj.get("status") != "approved"
@@ -1005,13 +1156,13 @@ def premortem_to_fmea(
                         raise HarnessError(
                             f"Pipeline summary stage2_fmea execution metadata does not match on-disk fmea_result.json in {pipe_dir_candidate}."
                         )
-                    fmea_note_norm = "" if saved_fmea.get("gate_note") is None else str(saved_fmea.get("gate_note"))
+                    fmea_note_norm = _norm_note(saved_fmea.get("gate_note"))
                     if fmea_note_norm != exp_note_norm:
                         raise HarnessError(
                             f"Approval attribution mismatch in {pipe_dir_candidate}: "
                             f"fmea_result.json gate_note ({fmea_note_norm!r}) != approved note ({exp_note_norm!r})."
                         )
-                    sum_s2_note = "" if sum_stage2.get("gate_note") is None else str(sum_stage2.get("gate_note"))
+                    sum_s2_note = _norm_note(sum_stage2.get("gate_note"))
                     if sum_s2_note != exp_note_norm:
                         raise HarnessError(
                             f"Approval attribution mismatch in {pipe_dir_candidate}: "
@@ -1022,7 +1173,7 @@ def premortem_to_fmea(
                         raise HarnessError(
                             f"Pipeline summary missing required gate_execution_provenance in {pipe_dir_candidate}."
                         )
-                    prov_note_norm = "" if saved_prov.get("note") is None else str(saved_prov.get("note"))
+                    prov_note_norm = _norm_note(saved_prov.get("note"))
                     if (
                         saved_prov.get("gate_id") != gate_id
                         or saved_prov.get("decision_hash") != current_dec_hash
@@ -1118,6 +1269,14 @@ def premortem_to_fmea(
                 },
             )
 
+        source_input_sha: Optional[str] = None
+        if target_path is not None:
+            tp_resolved = Path(target_path).expanduser().resolve()
+            if tp_resolved.is_file():
+                source_input_sha = _hash_file_bytes(tp_resolved)
+        elif plan_text is not None:
+            source_input_sha = hashlib.sha256(str(plan_text).encode("utf-8")).hexdigest()
+
         pm_res = run_premortem(
             target_path=target_path,
             plan_text=plan_text,
@@ -1143,6 +1302,7 @@ def premortem_to_fmea(
             "run_id": run_id,
             "target_type": saved_target_type,
             "target_path": eff_target_path,
+            "source_input_sha256": source_input_sha,
             "display_name": pm_res.get("display_name") or (Path(target_path).name if target_path else "inline_plan"),
             "evidence_bundle_path": str(saved_ev_path),
             "evidence_sha256": saved_ev_sha,
@@ -1429,47 +1589,35 @@ def premortem_to_fmea(
                 "note": gate_note or "",
             }
 
-        # Collect staged FMEA files into memory before acquiring lock so commit is minimal & atomic.
+        # Collect staged FMEA files into memory before acquiring lock and rewrite any staging path
+        # references (including JSON-escaped paths in run_meta.json!) back to canonical `stage2_fmea`.
         staged_fmea_payloads: List[tuple[Path, str]] = []
         if stage_fmea_dir.is_dir():
             for sp in sorted(stage_fmea_dir.rglob("*")):
                 if sp.is_file():
-                    staged_fmea_payloads.append((sp.relative_to(stage_fmea_dir), sp.read_text(encoding="utf-8")))
+                    rewritten = _rewrite_stage_text(sp.read_text(encoding="utf-8"), stage_fmea_dir, fmea_dir)
+                    staged_fmea_payloads.append((sp.relative_to(stage_fmea_dir), rewritten))
 
         # Critical section serialized with decide_gate() and concurrent resumes under run_dir_lock:
         # 1. Re-verify gate state & decision_hash BEFORE touching ANY canonical file.
-        # 2. Snapshot pre-existing canonical files for rollback on OSError.
-        # 3. Publish stage2_fmea/, pipeline_report.md, report.html, pipeline_summary.json, run_state.json.
+        # 2. Snapshot ONLY the exact files we are publishing this run (NEVER reading or deleting
+        #    unrelated user files or binary blobs such as review_notes.md / .DS_Store / .png in stage2_fmea/).
+        # 3. Publish stage2_fmea files, pipeline_report.md, report.html, pipeline_summary.json, run_state.json.
         with run_dir_lock(pipe_dir):
             _verify_gate_still_matches()
 
-            prev_canonical: Dict[Path, Optional[str]] = {
-                p_md_path: p_md_path.read_text(encoding="utf-8") if p_md_path.is_file() else None,
-                p_html_path: p_html_path.read_text(encoding="utf-8") if p_html_path.is_file() else None,
-                p_json_path: p_json_path.read_text(encoding="utf-8") if p_json_path.is_file() else None,
+            target_publish_paths: List[Path] = [fmea_dir / rel for rel, _ in staged_fmea_payloads]
+            target_publish_paths.extend([p_md_path, p_html_path, p_json_path])
+            prev_canonical: Dict[Path, Optional[bytes]] = {
+                tp: tp.read_bytes() if tp.is_file() else None
+                for tp in target_publish_paths
             }
-            existing_fmea_files: List[Path] = []
-            if fmea_dir.is_dir():
-                for ep in sorted(fmea_dir.rglob("*")):
-                    if ep.is_file():
-                        existing_fmea_files.append(ep)
-                        prev_canonical[ep] = ep.read_text(encoding="utf-8")
 
-            staged_rel_set = {rel for rel, _ in staged_fmea_payloads}
-            written_targets: List[Path] = []
             try:
                 fmea_dir.mkdir(parents=True, exist_ok=True)
-                for ep in existing_fmea_files:
-                    if ep.relative_to(fmea_dir) not in staged_rel_set:
-                        ep.unlink(missing_ok=True)
                 for rel, text_body in staged_fmea_payloads:
-                    dst = fmea_dir / rel
-                    if dst not in prev_canonical:
-                        prev_canonical[dst] = None
-                    written_targets.append(dst)
-                    atomic_write_text(dst, text_body)
+                    atomic_write_text(fmea_dir / rel, text_body)
 
-                written_targets.extend([p_md_path, p_html_path, p_json_path])
                 atomic_write_text(p_md_path, md_content)
                 atomic_write_text(p_html_path, html_content)
                 p_json = atomic_write_json(p_json_path, summary)
@@ -1488,10 +1636,13 @@ def premortem_to_fmea(
                         },
                     )
             except OSError:
-                for path_obj, prev_text in prev_canonical.items():
+                for path_obj, prev_bytes in prev_canonical.items():
                     try:
-                        if prev_text is not None:
-                            atomic_write_text(path_obj, prev_text)
+                        if prev_bytes is not None:
+                            try:
+                                atomic_write_text(path_obj, prev_bytes.decode("utf-8"))
+                            except UnicodeDecodeError:
+                                path_obj.write_bytes(prev_bytes)
                         else:
                             path_obj.unlink(missing_ok=True)
                     except OSError:

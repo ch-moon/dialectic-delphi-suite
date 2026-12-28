@@ -62,7 +62,11 @@ from dsuite.math_engines.ahp import (
     ahp_solve,
 )
 from dsuite.math_engines.delphi_stats import delphi_blind_shuffle, scrub_speaker_mentions
-from dsuite.math_engines.fmea import fmea_aggregate_ratings, fmea_names_compatible
+from dsuite.math_engines.fmea import (
+    fmea_aggregate_ratings,
+    fmea_matches_other_canonical,
+    fmea_names_compatible,
+)
 from dsuite.math_engines.idea import idea_aggregate, normalize_idea_unit, round_shift_delta
 from dsuite.math_engines.ngt import (
     ngt_aggregate_rankings,
@@ -1008,6 +1012,12 @@ Return ONLY strict JSON matching NGTSubmission.
     ]
     for rank, cand in enumerate(agg["ranking"], 1):
         md_lines.append(f"{rank}. **{cand}** (Borda: `{agg['borda_scores'][cand]}`)")
+    if dedup.get("merged_duplicates"):
+        md_lines.extend(["", "## Merged Duplicates", ""])
+        for dup in dedup["merged_duplicates"]:
+            md_lines.append(
+                f"- `{dup['dropped']}` -> **{dup['kept']}** (similarity: `{dup['similarity']}`)"
+            )
     p_md = atomic_write_text(rdir / "ngt_report.md", "\n".join(md_lines) + "\n")
     p_html = write_report_html(
         rdir / "report.html",
@@ -1319,6 +1329,13 @@ def _validate_fmea_evaluator_ids(
         seen.add(fid)
         if canonical_by_id and fid in canonical_by_id:
             submitted_name = str(r.get("failure_mode") or "").strip()
+            swapped_id = fmea_matches_other_canonical(fid, submitted_name, canonical_by_id)
+            if swapped_id is not None:
+                raise HarnessError(
+                    f"FMEA evaluator '{prov}' swapped failure_mode description for {fid}: "
+                    f"submitted {submitted_name!r} matches canonical ID {swapped_id!r} "
+                    f"({canonical_by_id[swapped_id]!r}) instead of {fid!r} ({canonical_by_id[fid]!r})."
+                )
             if not fmea_names_compatible(canonical_by_id[fid], submitted_name):
                 raise HarnessError(
                     f"FMEA evaluator '{prov}' returned incompatible failure_mode description for {fid}: "
@@ -1870,17 +1887,25 @@ _AAR_PII_KEY_SUBSTRINGS: Tuple[str, ...] = (
     "home_dir",
 )
 
-# Matches Windows & POSIX absolute user-home paths INCLUDING ALL Unicode letters/digits
-# (e.g. Korean `홍.길동`, accented names), spaces, internal periods (`Dr. Smith`, `Smith, Jr.`),
+# Matches Windows, WSL/SMB UNC, escaped Python-repr (`C:\\Users\\...`), and POSIX absolute
+# user-home paths INCLUDING ALL Unicode letters/digits (`홍.길동`), spaces, stopwords inside
+# directory segments (`Kim In Soo\a.txt`), internal periods (`Dr. Smith`, `Smith, Jr.`),
 # internal apostrophes (`O'Connor`, `James'\`), internal commas (`Smith, Jane`), semicolons,
 # and balanced parentheses/brackets, while preserving trailing sentence punctuation and
-# stopping cleanly before prose stopwords or a second path root.
+# stopping cleanly before leaf prose stopwords or a second path root.
 _PATH_STOPWORDS = (
     r"and|or|to|from|in|on|at|with|for|the|is|are|was|were|has|have|had|by|as|of|but|not|"
     r"that|this|then|when|where|while|which|who|failed|passed|completed|ran|exited|returned|"
     r"see|check|review|open|read|write|load|save|run|verify|inspect|file|path|next|after|before"
 )
-_NEXT_HOME_ROOT = r"(?:[A-Za-z]:[\\/]Users[\\/]|/(?:Users|home)/)"
+_WIN_SEP = r"(?:\\{1,2}|/)"
+_UNC_HOST = r"[^\s\\/\r\n\"'`,;)\]}}>:]+"
+_HOME_ROOT_WIN = (
+    rf"(?:[A-Za-z]:{_WIN_SEP}Users{_WIN_SEP}"
+    rf"|\\{{2,4}}wsl(?:\.localhost|\$){_WIN_SEP}{_UNC_HOST}{_WIN_SEP}(?:home|Users){_WIN_SEP}"
+    rf"|\\{{2,4}}{_UNC_HOST}{_WIN_SEP}(?:[A-Za-z]\${_WIN_SEP})?(?:Users|home){_WIN_SEP})"
+)
+_NEXT_HOME_ROOT = rf"(?:{_HOME_ROOT_WIN}|/(?:Users|home)/)"
 _BALANCED_PAREN = r"\((?:[^()\r\n\\/\"']|'(?=[\w]))+\)"
 _BALANCED_BRACK = r"\[(?:[^\[\]\r\n\\/\"']|'(?=[\w]))+\]"
 _SEG_WORD_WIN = (
@@ -1895,17 +1920,22 @@ _SEG_WORD_POSIX = (
     rf"|;(?=[\w])"
     rf"|[^\s/\\\r\n\"'`,;)\]}}>:])+"
 )
-_SEG_JOIN = (
+# Directory segments (followed by a path separator) may contain words like `In`, `And`, `The`
+# inside multi-word folder names, while leaf segments still stop before prose stopwords.
+_DIR_JOIN = rf"(?:,[ ]*(?!{_NEXT_HOME_ROOT})|[ ]+(?!{_NEXT_HOME_ROOT}))"
+_LEAF_JOIN = (
     rf"(?:,[ ]*(?!(?:{_PATH_STOPWORDS})\b)(?!{_NEXT_HOME_ROOT})"
     rf"|[ ]+(?!(?:{_PATH_STOPWORDS})\b)(?!{_NEXT_HOME_ROOT}))"
 )
-_SEG_WIN = rf"{_SEG_WORD_WIN}(?:{_SEG_JOIN}{_SEG_WORD_WIN}){{0,10}}"
-_SEG_POSIX = rf"{_SEG_WORD_POSIX}(?:{_SEG_JOIN}{_SEG_WORD_POSIX}){{0,10}}"
+_DIR_SEG_WIN = rf"{_SEG_WORD_WIN}(?:{_DIR_JOIN}{_SEG_WORD_WIN}){{0,10}}"
+_DIR_SEG_POSIX = rf"{_SEG_WORD_POSIX}(?:{_DIR_JOIN}{_SEG_WORD_POSIX}){{0,10}}"
+_LEAF_WIN = rf"{_SEG_WORD_WIN}(?:{_LEAF_JOIN}{_SEG_WORD_WIN}){{0,10}}"
+_LEAF_POSIX = rf"{_SEG_WORD_POSIX}(?:{_LEAF_JOIN}{_SEG_WORD_POSIX}){{0,10}}"
 
 _HOME_PATH_RE = re.compile(
-    rf"(?:[A-Za-z]:[\\/]Users[\\/](?:{_SEG_WIN}[\\/])*{_SEG_WIN}"
-    rf"|/Users/(?:{_SEG_POSIX}/)*{_SEG_POSIX}"
-    rf"|/home/(?:{_SEG_POSIX}/)*{_SEG_POSIX})",
+    rf"(?:{_HOME_ROOT_WIN}(?:{_DIR_SEG_WIN}{_WIN_SEP})*{_LEAF_WIN}"
+    rf"|/Users/(?:{_DIR_SEG_POSIX}/)*{_LEAF_POSIX}"
+    rf"|/home/(?:{_DIR_SEG_POSIX}/)*{_LEAF_POSIX})",
     re.IGNORECASE,
 )
 

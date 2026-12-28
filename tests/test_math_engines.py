@@ -362,6 +362,21 @@ class TestNGTEngine(unittest.TestCase):
         self.assertIn("출력을 1 MW로 제한", dedup["unique_ideas"])
         self.assertIn("출력을 1 mW로 제한", dedup["unique_ideas"])
 
+        # B-4: Distinct ideas differing in ANY content word (Enable/Disable, login/payment, and/or, etc.)
+        # MUST NOT collapse, while article/punctuation/case-only duplicates continue to merge!
+        for distinct_a, distinct_b in (
+            ("Enable read caching in the gateway service", "Disable read caching in the gateway service"),
+            ("Add rate limiting to the login endpoint", "Add rate limiting to the payment endpoint"),
+            ("Deploy to primary database", "Deploy to replica database"),
+            ("Require MFA and SSO for admin login", "Require MFA or SSO for admin login"),
+            ("Turn on caching in gateway", "Turn off caching in gateway"),
+        ):
+            d_sep = ngt_dedup_ideas([distinct_a, distinct_b])
+            self.assertEqual(d_sep["unique_count"], 2, f"NGT false-merged {distinct_a!r} + {distinct_b!r}")
+        d_art = ngt_dedup_ideas(["Add a rate limit to the login endpoint", "Add rate limit to login endpoint!"])
+        self.assertEqual(d_art["unique_count"], 1)
+        self.assertEqual(len(d_art["merged_duplicates"]), 1)
+
         res = ngt_aggregate_rankings(
             cands,
             [
@@ -597,6 +612,24 @@ class TestFMEAEngine(unittest.TestCase):
                     ],
                     expected_ids=["FM-01"],
                     canonical_names={"FM-01": canon_label},
+                    strict_names=True,
+                )
+
+        # B-5: Cross-ID row swaps MUST be rejected even for word-unit / semantic pairs!
+        for c1, c2 in (
+            ("복구에 3일 소요", "복구에 3시간 소요"),
+            ("복구 시간 30분 초과", "복구 시간 30초 초과"),
+            ("손실 1 billion 발생", "손실 1 million 발생"),
+            ("Failover to primary node fails", "Failover to replica node fails"),
+        ):
+            with self.assertRaises(ValueError):
+                fmea_aggregate_ratings(
+                    [
+                        {"evaluator_id": "e1", "id": "FM-01", "failure_mode": c2, "S": 2, "O": 1, "D": 1},
+                        {"evaluator_id": "e1", "id": "FM-02", "failure_mode": c1, "S": 9, "O": 4, "D": 7},
+                    ],
+                    expected_ids=["FM-01", "FM-02"],
+                    canonical_names={"FM-01": c1, "FM-02": c2},
                     strict_names=True,
                 )
         with self.assertRaises(ValueError):

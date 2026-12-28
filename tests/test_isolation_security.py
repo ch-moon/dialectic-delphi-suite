@@ -467,6 +467,16 @@ class TestSanitizerSecretScanner(unittest.TestCase):
             'PASSWORD=blue#OrangeRose345',
             'api_key: str = "realProductionSecret999"',
             '{"password": "sample pass phrase"}',
+            '{"dbPassword": "hunter2-Zq8vKp3x"}',
+            '{"jwtSecret": "hunter2-Zq8vKp3x"}',
+            '{"slackBotToken": "hunter2-Zq8vKp3x"}',
+            '{"x-api-key": "hunter2-Zq8vKp3x"}',
+            'dbPassword: hunter2-Zq8vKp3x',
+            'slackBotToken=hunter2-Zq8vKp3x',
+            'const password: string = "hunter2-Zq8vKp3x";',
+            'const dbPassword: string = "hunter2-Zq8vKp3x";',
+            'password := "hunter2-Zq8vKp3x"',
+            'dbPassword := "hunter2-Zq8vKp3x"',
         ):
             with self.subTest(structured_secret=structured_secret):
                 with self.assertRaises(SecretLeakError):
@@ -495,6 +505,9 @@ class TestSanitizerSecretScanner(unittest.TestCase):
                 ("paren_lower_ini.ini", "[login]\npassword = (abc secret phrase)\n"),
                 ("tuple_in_ini.ini", "[login]\npassword = (a, b, cdefgh)\n"),
                 ("ternary_ini.ini", "[login]\npassword = bright sun if rain else cloud\n"),
+                ("camel_json.json", '{"dbPassword": "hunter2-Zq8vKp3x"}\n'),
+                ("ts_typed.ts", 'const password: string = "hunter2-Zq8vKp3x";\n'),
+                ("go_short.go", 'password := "hunter2-Zq8vKp3x"\n'),
             ):
                 cf = Path(tmp_cfg) / fname
                 cf.write_text(body, encoding="utf-8")
@@ -876,6 +889,8 @@ class TestProviderCommandBuildersAndZDR(unittest.TestCase):
 
             # (NO ZDR) models MUST be blocked unless allow_no_zdr=True
             for no_zdr_model in (
+                "fable",
+                "claude-fable",
                 "claude-fable-5-2",
                 "claude-fable-5-2-high",
                 "mystery-model (NO ZDR)",

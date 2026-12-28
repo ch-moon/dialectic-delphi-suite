@@ -23,6 +23,10 @@ from dsuite.math_engines._units import (
 )
 
 _OP_TOKEN_RE = re.compile(r"(<=|>=|!=|==|[<>=+\-%])")
+# Only pure English articles are ignored when comparing content words so distinct ideas
+# differing in ANY content word or logical/polarity word (Enable/Disable, login/payment,
+# primary/replica, and/or, on/off, from/to, with/without) NEVER silently collapse.
+_NGT_ARTICLE_WORDS = frozenset({"a", "an", "the"})
 
 
 def ngt_shuffle_candidates(
@@ -57,6 +61,10 @@ def _tokenize(norm_text: str) -> set[str]:
     return {tok for tok in norm_text.split(" ") if tok}
 
 
+def _content_tokens(norm_text: str) -> set[str]:
+    return {tok for tok in norm_text.split(" ") if tok and tok not in _NGT_ARTICLE_WORDS}
+
+
 def _extract_idea_text(item: Union[str, Mapping[str, Any]]) -> str:
     if isinstance(item, str):
         return item.strip()
@@ -82,7 +90,7 @@ def ngt_dedup_ideas(
 
     unique_ideas: List[str] = []
     unique_norms: List[str] = []
-    unique_tokens: List[set[str]] = []
+    unique_content_tokens: List[set[str]] = []
     unique_nums: List[List[Any]] = []
     unique_ops: List[List[str]] = []
     unique_si: List[List[str]] = []
@@ -95,7 +103,7 @@ def ngt_dedup_ideas(
             continue
         valid_count += 1
         norm = _normalize_idea(text)
-        tokens = _tokenize(norm)
+        content_tokens = _content_tokens(norm)
         nums = extract_canonical_numbers(text)
         ops = _OP_TOKEN_RE.findall(norm)
         si_units = extract_case_sensitive_units(text)
@@ -109,20 +117,16 @@ def ngt_dedup_ideas(
                 matched_sim = 1.0
                 break
             if (
-                len(norm) >= 12
-                and len(existing_norm) >= 12
+                content_tokens
+                and content_tokens == unique_content_tokens[i]
                 and nums == unique_nums[i]
                 and ops == unique_ops[i]
                 and si_units == unique_si[i]
             ):
-                union_len = len(tokens | unique_tokens[i])
-                jaccard = (len(tokens & unique_tokens[i]) / union_len) if union_len else 0.0
-                if jaccard >= 0.65:
-                    seq_ratio = difflib.SequenceMatcher(None, norm, existing_norm).ratio()
-                    sim = max(jaccard, seq_ratio)
-                    if sim >= similarity_threshold and sim > matched_sim:
-                        matched_idx = i
-                        matched_sim = sim
+                seq_ratio = difflib.SequenceMatcher(None, norm, existing_norm).ratio()
+                if seq_ratio >= similarity_threshold and seq_ratio > matched_sim:
+                    matched_idx = i
+                    matched_sim = seq_ratio
 
         if matched_idx is not None:
             merged_duplicates.append(
@@ -135,7 +139,7 @@ def ngt_dedup_ideas(
         else:
             unique_ideas.append(text)
             unique_norms.append(norm)
-            unique_tokens.append(tokens)
+            unique_content_tokens.append(content_tokens)
             unique_nums.append(nums)
             unique_ops.append(ops)
             unique_si.append(si_units)

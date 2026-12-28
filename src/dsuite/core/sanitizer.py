@@ -762,33 +762,44 @@ _TOKEN_PATTERNS: Tuple[Tuple[str, Pattern[str]], ...] = (
     ),
 )
 
-# Matches snake_case AND camelCase secret keys (case-insensitive) plus Authorization.
-# Prefix bounded to {0,63}_ to guarantee O(N) scan time even on 256 KiB single-line inputs.
-_SECRET_KEY_FRAGMENT = (
-    r"(?:[A-Za-z][A-Za-z0-9_\-]{0,63}_)?"
-    r"(?:API_KEY|APIKEY|API_SECRET|APISECRET|SECRET_KEY|SECRETKEY|ACCESS_KEY|ACCESSKEY|"
-    r"PRIVATE_KEY|PRIVATEKEY|AUTH_TOKEN|AUTHTOKEN|ACCESS_TOKEN|ACCESSTOKEN|"
-    r"REFRESH_TOKEN|REFRESHTOKEN|CLIENT_SECRET|CLIENTSECRET|PASSWORD|PASSWD|"
-    r"DATABASE_URL|DATABASEURL|SIGNING_SECRET|SIGNINGSECRET|WEBHOOK_SECRET|WEBHOOKSECRET|"
-    r"CREDENTIAL|AUTH_KEY|AUTHKEY|AUTHORIZATION|TOKEN|SECRET)"
+# Matches snake_case, kebab-case, AND prefixed camelCase/PascalCase secret keys
+# (e.g. `dbPassword`, `jwtSecret`, `slackBotToken`, `clientSecret`, `MY_API_KEY`, `x-api-key`).
+# Prefix length is bounded to guarantee O(N) scan time even on 256 KiB single-line inputs.
+_SECRET_KEY_SUFFIX_UPPER = (
+    r"API[_\-]?KEY|API[_\-]?SECRET|SECRET[_\-]?KEY|ACCESS[_\-]?KEY|"
+    r"PRIVATE[_\-]?KEY|AUTH[_\-]?TOKEN|ACCESS[_\-]?TOKEN|"
+    r"REFRESH[_\-]?TOKEN|CLIENT[_\-]?SECRET|PASSWORD|PASSWD|"
+    r"DATABASE[_\-]?URL|SIGNING[_\-]?SECRET|WEBHOOK[_\-]?SECRET|"
+    r"CREDENTIAL|AUTH[_\-]?KEY|AUTHORIZATION|TOKEN|SECRET"
 )
+_SECRET_KEY_CAMEL_SUFFIX = (
+    r"ApiKey|APIKey|ApiSecret|APISecret|SecretKey|AccessKey|PrivateKey|"
+    r"AuthToken|AccessToken|RefreshToken|ClientSecret|Password|Passwd|"
+    r"DatabaseUrl|DatabaseURL|SigningSecret|WebhookSecret|Credential|AuthKey|"
+    r"Authorization|Token|Secret"
+)
+_SECRET_KEY_FRAGMENT = (
+    rf"(?:(?:[A-Za-z][A-Za-z0-9_\-]{{0,63}}[_\-])?(?:{_SECRET_KEY_SUFFIX_UPPER})"
+    rf"|(?-i:[A-Za-z][a-zA-Z0-9]{{0,62}}(?:{_SECRET_KEY_CAMEL_SUFFIX})))"
+)
+_OPTIONAL_TYPE_ANNOTATION = r"(?:[ \t]*:[ \t]*[A-Za-z0-9_.\[\], |?<>]{1,64})?"
 
 _SECRET_KEY_NAME_RE = re.compile(rf"(?i)^{_SECRET_KEY_FRAGMENT}$")
 
-# Quoted `=` assignments (supports spaces and embedded opposite quotes)
+# Quoted `=` / `:=` / typed (`const password: string = "..."`) assignments (spaces & opposite quotes allowed)
 _ENV_ASSIGNMENT_DQUOTED_RE = re.compile(
-    rf"(?i)(?<![A-Za-z0-9_\-])({_SECRET_KEY_FRAGMENT})"
-    r'[ \t]*=[ \t]*"((?:\\"|[^"\r\n]){8,})"'
+    rf"(?i)(?<![A-Za-z0-9_\-])({_SECRET_KEY_FRAGMENT}){_OPTIONAL_TYPE_ANNOTATION}"
+    r'[ \t]*:?=[ \t]*"((?:\\"|[^"\r\n]){8,})"'
 )
 _ENV_ASSIGNMENT_SQUOTED_RE = re.compile(
-    rf"(?i)(?<![A-Za-z0-9_\-])({_SECRET_KEY_FRAGMENT})"
-    r"[ \t]*=[ \t]*'((?:\\'|[^'\r\n]){8,})'"
+    rf"(?i)(?<![A-Za-z0-9_\-])({_SECRET_KEY_FRAGMENT}){_OPTIONAL_TYPE_ANNOTATION}"
+    r"[ \t]*:?=[ \t]*'((?:\\'|[^'\r\n]){8,})'"
 )
 
-# Unquoted `=` assignment (handles `.env` / INI lines and inline key=value secrets, including embedded `#` without space)
+# Unquoted `=` / `:=` assignment (handles `.env` / INI lines and inline key=value secrets, including embedded `#` without space)
 _ENV_ASSIGNMENT_UNQUOTED_RE = re.compile(
     rf"(?i)(?<![A-Za-z0-9_\-])({_SECRET_KEY_FRAGMENT})"
-    r"([ \t]*=[ \t]*)([^\s'\"#,;}\]\r\n][^\s'\",;}\]\r\n]{7,})"
+    r"([ \t]*:?=[ \t]*)([^\s'\"#,;}\]\r\n][^\s'\",;}\]\r\n]{7,})"
 )
 
 # Line-level unquoted INI / `.env` values (multi-word passphrases incl. `+`/`&`/`and`/`#tag`,
@@ -796,7 +807,7 @@ _ENV_ASSIGNMENT_UNQUOTED_RE = re.compile(
 # Trailing `#` stops ONLY before whitespace or EOL (`# comment`), preserving embedded `#tag` suffixes.
 _ENV_ASSIGNMENT_INI_LINE_RE = re.compile(
     rf"(?im)^[ \t]*({_SECRET_KEY_FRAGMENT})"
-    r"([ \t]*=[ \t]*)([^\s\r\n][^\r\n]*?)(?=(?:[ \t]+#(?:[ \t]|$)|[ \t]*(?:$|\r?\n)))"
+    r"([ \t]*:?=[ \t]*)([^\s\r\n][^\r\n]*?)(?=(?:[ \t]+#(?:[ \t]|$)|[ \t]*(?:$|\r?\n)))"
 )
 
 # JSON / YAML quoted key-value pairs (supports spaces and embedded opposite quotes)
