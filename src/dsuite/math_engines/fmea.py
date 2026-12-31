@@ -79,7 +79,10 @@ _PROSE_CMP_SUBS: Sequence[tuple[re.Pattern[str], str]] = (
     (re.compile(rf"(?<![A-Za-z0-9])(?:greater\s+than|more\s+than|exceeds|exceeding|above|over){_FOLLOWED_BY_NUM}", re.IGNORECASE), " > "),
     (re.compile(rf"(?<![A-Za-z0-9])(?:less\s+than|fewer\s+than|below|under){_FOLLOWED_BY_NUM}", re.IGNORECASE), " < "),
 )
-_NEGATION_EN_RE = re.compile(r"(?<![A-Za-z0-9])(?:not|no|never|without|cannot|can't|won't|don't|doesn't|isn't|aren't)(?![A-Za-z0-9])", flags=re.IGNORECASE)
+_NEGATION_EN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:not|no|never|without|cannot|can't|won't|don't|doesn't|isn't|aren't|lack|lacks|lacked|lacking|missing|absent|none)(?![A-Za-z0-9])",
+    flags=re.IGNORECASE,
+)
 _NEGATION_KO_RE = re.compile(r"(?<![가-힣])안(?![가-힣])|안\s*(?:됨|함|되)|(?<![가-힣])미(?=[가-힣])|없")
 _FMEA_STOP_TOKENS: frozenset[str] = frozenset({
     "a", "an", "the", "of", "in", "on", "to", "for", "or", "and", "by", "with", "at", "is", "are", "be",

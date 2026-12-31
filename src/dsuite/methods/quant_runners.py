@@ -1491,7 +1491,7 @@ Return ONLY strict JSON matching PremortemObituary.
         sys_prompt = constitutional_framing(fam, role="Independent Reliability & FMEA S/O/D Scorer")
         id_rule = (
             f"- You MUST evaluate EVERY canonical ID in {json.dumps(expected_ids)} exactly once "
-            f"(preserve exact IDs and compatible `failure_mode` descriptions; no omissions, duplicates, or swaps).\n"
+            f"(preserve exact IDs and copy each canonical `failure_mode` string VERBATIM character-for-character from the JSON above — do NOT paraphrase, summarize, or abbreviate; no omissions, duplicates, or swaps).\n"
             if expected_ids
             else ""
         )

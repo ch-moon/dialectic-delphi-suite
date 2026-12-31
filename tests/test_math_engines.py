@@ -591,6 +591,20 @@ class TestFMEAEngine(unittest.TestCase):
         self.assertFalse(fmea_names_compatible("에너지를 1 MWh로 제한", "에너지를 1 mWh로 제한"))
         self.assertTrue(fmea_names_compatible("Refresh token race under peak load", "Refresh token race"))
         self.assertTrue(fmea_names_compatible("Failover over primary region", "Failover"))
+        # Lexical negation equivalence ("had no" <-> "lacked") without relaxing polarity inversion checks
+        self.assertTrue(
+            fmea_names_compatible(
+                "Full-title watchability had no repeatable measurement",
+                "Full-title watchability lacked repeatable measurement",
+            )
+        )
+        self.assertFalse(
+            fmea_names_compatible(
+                "Full-title watchability had repeatable measurement",
+                "Full-title watchability lacked repeatable measurement",
+            )
+        )
+        self.assertFalse(fmea_names_compatible("Audit logging present", "Audit logging missing"))
         # Strict aggregation MUST reject H->L downgrade across .5/5, 1e3/1e6, and sentence-period thresholds!
         for canon_label, bad_label in (
             ("출력 > .5 MW", "출력 > 5 MW"),
